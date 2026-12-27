@@ -1,0 +1,6 @@
+pgseam
+pgseam.exe
+bin/
+.tmp-pgtest/
+coverage.out
+.env
