@@ -1,0 +1,54 @@
+name: pgseam
+description: Catch PostgreSQL transaction-pooling bugs and RDS Proxy pinning triggers in CI
+inputs:
+  profile:
+    description: Pooler profile (supavisor, pgbouncer, neon, hyperdrive, rds-proxy, strict)
+    required: false
+    default: supavisor
+  upstream:
+    description: Upstream PostgreSQL DSN (defaults to DATABASE_URL env var)
+    required: false
+    default: ""
+  command:
+    description: Test command to run with DATABASE_URL routed through pgseam
+    required: true
+  env:
+    description: Env var name injected into command
+    required: false
+    default: DATABASE_URL
+  format:
+    description: Report format (text or json)
+    required: false
+    default: text
+  redact:
+    description: Redact string literals in reported SQL
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.25"
+    - name: Install pgseam
+      shell: bash
+      run: go install github.com/glacerous/pgseam@latest
+    - name: Run command through pgseam
+      shell: bash
+      env:
+        PGSEAM_PROFILE: ${{ inputs.profile }}
+        PGSEAM_UPSTREAM: ${{ inputs.upstream }}
+        PGSEAM_ENV: ${{ inputs.env }}
+        PGSEAM_FORMAT: ${{ inputs.format }}
+        PGSEAM_REDACT: ${{ inputs.redact }}
+        PGSEAM_CMD: ${{ inputs.command }}
+      run: |
+        args=(run --profile "$PGSEAM_PROFILE" --env "$PGSEAM_ENV" --format "$PGSEAM_FORMAT")
+        if [ -n "$PGSEAM_UPSTREAM" ]; then
+          args+=(--upstream "$PGSEAM_UPSTREAM")
+        fi
+        if [ "$PGSEAM_REDACT" = "true" ]; then
+          args+=(--redact)
+        fi
+        pgseam "${args[@]}" -- bash -c "$PGSEAM_CMD"
