@@ -595,3 +595,52 @@ func TestIntegration_PoolAuthSCRAMAndMD5(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegration_TLSMITMAndReject(t *testing.T) {
+	upstream := startTempPostgres(t)
+	upCfg, err := ParseUpstreamDSN(upstream)
+	if err != nil {
+		t.Fatalf("ParseUpstreamDSN: %v", err)
+	}
+	prof, _ := rules.GetProfile("supavisor")
+	ctx := context.Background()
+
+	t.Run("reject mode emits fail-loud diagnostic on sslmode=require", func(t *testing.T) {
+		var diags []string
+		px, addr := startTestProxyWithOpts(t, Options{
+			Upstream: upCfg,
+			Profile:  prof,
+			TLSMode:  "reject",
+			OnDiagnostic: func(msg string) {
+				diags = append(diags, msg)
+			},
+		})
+		dsn := fmt.Sprintf("postgres://postgres@%s/postgres?sslmode=require", addr)
+		if _, err := pgx.Connect(ctx, dsn); err == nil {
+			t.Fatalf("expected sslmode=require to fail under --tls=reject")
+		}
+		if px.Stats().TLSRejects == 0 || len(diags) == 0 {
+			t.Fatalf("expected TLSRejects > 0 and diagnostic, got rejects=%d diags=%v", px.Stats().TLSRejects, diags)
+		}
+	})
+
+	t.Run("mitm mode accepts sslmode=require and still catches violations", func(t *testing.T) {
+		px, addr := startTestProxyWithOpts(t, Options{
+			Upstream: upCfg,
+			Profile:  prof,
+			TLSMode:  "mitm",
+		})
+		dsn := fmt.Sprintf("postgres://postgres@%s/postgres?sslmode=require", addr)
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect mitm sslmode=require: %v", err)
+		}
+		defer conn.Close(ctx)
+		if _, err := conn.Exec(ctx, "SET search_path = public", pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatalf("exec: %v", err)
+		}
+		if !hasRule(px.Stats().Findings, "session-set") {
+			t.Fatalf("expected session-set finding through TLS MITM, got %+v", px.Stats().Findings)
+		}
+	})
+}

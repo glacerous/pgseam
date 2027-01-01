@@ -114,6 +114,9 @@ func cmdRun(args []string) int {
 	maxPrepared := fs.Int("max-prepared", -2, "override profile max prepared statements (-1 unlimited, 0 disallow, >0 cap)")
 	poolSize := fs.Int("pool-size", 0, "bounded upstream backend pool size (0 = 1:1 pass-through)")
 	shuffleBackends := fs.Bool("shuffle-backends", false, "swap upstream backend on every ReadyForQuery('I') (implies --pool-size 2)")
+	tlsMode := fs.String("tls", "reject", "client SSLRequest handling (reject, mitm)")
+	tlsCert := fs.String("tls-cert", "", "PEM certificate path for --tls=mitm")
+	tlsKey := fs.String("tls-key", "", "PEM private key path for --tls=mitm")
 	format := fs.String("format", "text", "report format (text, json)")
 	reportOut := fs.String("report-out", "", "write report to file path (default stderr)")
 	redact := fs.Bool("redact", false, "redact string literals in reported SQL")
@@ -158,6 +161,12 @@ func cmdRun(args []string) int {
 		Profile:         prof,
 		PoolSize:        *poolSize,
 		ShuffleBackends: *shuffleBackends,
+		TLSMode:         *tlsMode,
+		TLSCert:         *tlsCert,
+		TLSKey:          *tlsKey,
+		OnDiagnostic: func(msg string) {
+			fmt.Fprintln(os.Stderr, msg)
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pgseam run: %v\n", err)
@@ -224,6 +233,9 @@ func cmdProxy(args []string) int {
 	maxPrepared := fs.Int("max-prepared", -2, "override profile max prepared statements (-1 unlimited, 0 disallow, >0 cap)")
 	poolSize := fs.Int("pool-size", 0, "bounded upstream backend pool size (0 = 1:1 pass-through)")
 	shuffleBackends := fs.Bool("shuffle-backends", false, "swap upstream backend on every ReadyForQuery('I') (implies --pool-size 2)")
+	tlsMode := fs.String("tls", "reject", "client SSLRequest handling (reject, mitm)")
+	tlsCert := fs.String("tls-cert", "", "PEM certificate path for --tls=mitm")
+	tlsKey := fs.String("tls-key", "", "PEM private key path for --tls=mitm")
 	format := fs.String("format", "text", "summary report format (text, json)")
 	redact := fs.Bool("redact", false, "redact string literals in reported SQL")
 	failOnViolation := fs.Bool("fail-on-violation", false, "exit 1 on shutdown if violations were detected")
@@ -257,10 +269,16 @@ func cmdProxy(args []string) int {
 		Profile:         prof,
 		PoolSize:        *poolSize,
 		ShuffleBackends: *shuffleBackends,
+		TLSMode:         *tlsMode,
+		TLSCert:         *tlsCert,
+		TLSKey:          *tlsKey,
 		OnFinding: func(f rules.Finding) {
 			if strings.ToLower(*format) != "json" {
 				_ = report.WriteFindingLine(os.Stderr, f, *redact)
 			}
+		},
+		OnDiagnostic: func(msg string) {
+			fmt.Fprintln(os.Stderr, msg)
 		},
 	})
 	if err != nil {

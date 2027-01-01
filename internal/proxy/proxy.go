@@ -3,11 +3,13 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,15 +22,20 @@ type Options struct {
 	ListenAddr      string
 	Upstream        UpstreamConfig
 	Profile         rules.Profile
-	PoolSize        int  // 0 = 1:1 pass-through; >0 = bounded backend pool
-	ShuffleBackends bool // swap backends on every ReadyForQuery('I'); implies PoolSize=2 if 0
+	PoolSize        int    // 0 = 1:1 pass-through; >0 = bounded backend pool
+	ShuffleBackends bool   // swap backends on every ReadyForQuery('I'); implies PoolSize=2 if 0
+	TLSMode         string // "reject" (default) or "mitm"
+	TLSCert         string
+	TLSKey          string
 	OnFinding       func(rules.Finding)
+	OnDiagnostic    func(string)
 }
 
 // Stats holds aggregate counts and findings collected by the proxy.
 type Stats struct {
 	Connections uint64
 	Queries     uint64
+	TLSRejects  uint64
 	Findings    []rules.Finding
 	Pins        []rules.PinInfo
 }
@@ -36,16 +43,18 @@ type Stats struct {
 // Proxy accepts PostgreSQL v3 client connections, forwards raw frames
 // transparently to upstream, and records transaction-pooling violations.
 type Proxy struct {
-	ln        net.Listener
-	opts      Options
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	nextID    atomic.Uint64
-	connCount atomic.Uint64
-	qryCount  atomic.Uint64
-	pool      *backendPool
-	cancels   *cancelTable
+	ln         net.Listener
+	opts       Options
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	nextID     atomic.Uint64
+	connCount  atomic.Uint64
+	qryCount   atomic.Uint64
+	tlsRejects atomic.Uint64
+	pool       *backendPool
+	cancels    *cancelTable
+	tlsCfg     *tls.Config
 
 	mu       sync.Mutex
 	closed   bool
@@ -65,6 +74,24 @@ func Start(opts Options) (*Proxy, error) {
 	if opts.PoolSize > 0 && !isLoopbackListenAddr(opts.ListenAddr) {
 		return nil, fmt.Errorf("refusing pooled/shuffle mode on non-loopback address %q (proxy authenticates clients with trust locally)", opts.ListenAddr)
 	}
+	tlsMode := strings.ToLower(strings.TrimSpace(opts.TLSMode))
+	if tlsMode == "" {
+		tlsMode = "reject"
+	}
+	var tlsCfg *tls.Config
+	var err error
+	switch tlsMode {
+	case "reject":
+	case "mitm":
+		tlsCfg, err = loadOrGenerateTLSConfig(opts.TLSCert, opts.TLSKey)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unknown --tls mode %q (valid: reject, mitm)", opts.TLSMode)
+	}
+	opts.TLSMode = tlsMode
+
 	ln, err := net.Listen("tcp", opts.ListenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", opts.ListenAddr, err)
@@ -75,6 +102,7 @@ func Start(opts Options) (*Proxy, error) {
 		opts:   opts,
 		ctx:    ctx,
 		cancel: cancel,
+		tlsCfg: tlsCfg,
 		active: make(map[net.Conn]struct{}),
 	}
 	if opts.PoolSize > 0 {
@@ -102,6 +130,7 @@ func (p *Proxy) Stats() Stats {
 	return Stats{
 		Connections: p.connCount.Load(),
 		Queries:     p.qryCount.Load(),
+		TLSRejects:  p.tlsRejects.Load(),
 		Findings:    cp,
 		Pins:        pins,
 	}
@@ -182,6 +211,12 @@ func (p *Proxy) recordPin(info *rules.PinInfo) {
 	p.mu.Unlock()
 }
 
+func (p *Proxy) emitDiagnostic(msg string) {
+	if p.opts.OnDiagnostic != nil {
+		p.opts.OnDiagnostic(msg)
+	}
+}
+
 func (p *Proxy) acceptLoop() {
 	defer p.wg.Done()
 	for {
@@ -208,13 +243,40 @@ func (p *Proxy) handleClient(client net.Conn) {
 	cr := bufio.NewReaderSize(client, 32*1024)
 
 	var startupRaw []byte
+	rejectedTLS := false
+	clientTLS := false
 	for {
 		code, raw, err := readStartupPacket(cr)
 		if err != nil {
+			if rejectedTLS && startupRaw == nil {
+				p.emitDiagnostic(fmt.Sprintf("pgseam: error: client %s disconnected after TLS rejection (driver likely requires sslmode=require; re-run with --tls=mitm or sslmode=disable)", client.RemoteAddr()))
+			}
 			return
 		}
 		switch code {
-		case sslRequestCode, gssEncRequestCode:
+		case sslRequestCode:
+			if p.opts.TLSMode == "mitm" && p.tlsCfg != nil && !clientTLS {
+				if _, err := client.Write([]byte{'S'}); err != nil {
+					return
+				}
+				tc := tls.Server(client, p.tlsCfg)
+				if err := tc.HandshakeContext(p.ctx); err != nil {
+					p.emitDiagnostic(fmt.Sprintf("pgseam: error: client TLS MITM handshake failed from %s: %v", client.RemoteAddr(), err))
+					_ = tc.Close()
+					return
+				}
+				client = tc
+				cr = bufio.NewReaderSize(client, 32*1024)
+				clientTLS = true
+				continue
+			}
+			p.tlsRejects.Add(1)
+			rejectedTLS = true
+			p.emitDiagnostic(fmt.Sprintf("pgseam: warning: client requested TLS (SSLRequest) from %s; replied 'N' (use --tls=mitm or sslmode=disable on loopback)", client.RemoteAddr()))
+			if _, err := client.Write([]byte{'N'}); err != nil {
+				return
+			}
+		case gssEncRequestCode:
 			if _, err := client.Write([]byte{'N'}); err != nil {
 				return
 			}
@@ -266,10 +328,10 @@ func (p *Proxy) handleClient(client net.Conn) {
 		}
 	}
 
-	p.handleClientPassthrough(client, cr, startupRaw)
+	p.handleClientPassthrough(client, cr, startupRaw, clientTLS)
 }
 
-func (p *Proxy) handleClientPassthrough(client net.Conn, cr *bufio.Reader, startupRaw []byte) {
+func (p *Proxy) handleClientPassthrough(client net.Conn, cr *bufio.Reader, startupRaw []byte, clientTLS bool) {
 	upstream, err := dialUpstream(p.ctx, p.opts.Upstream)
 	if err != nil {
 		_ = writeErrorResponse(client, "FATAL", "08006", err.Error())
@@ -332,6 +394,34 @@ func (p *Proxy) handleClientPassthrough(client net.Conn, cr *bufio.Reader, start
 		defer func() { _ = client.Close() }()
 		var buf []byte
 		for {
+			stateMu.Lock()
+			isReady := ready
+			stateMu.Unlock()
+			if !isReady && clientTLS {
+				mt, payload, raw, err := readMessageReuse(ur, buf)
+				if err != nil {
+					return
+				}
+				buf = raw
+				out := raw
+				if mt == 'R' {
+					out = stripSCRAMChannelBinding(raw)
+				}
+				if mt == 'Z' {
+					stateMu.Lock()
+					ready = true
+					if len(payload) >= 1 {
+						state.txByte = payload[0]
+						state.tracker.SyncTxState(payload[0])
+					}
+					stateMu.Unlock()
+				}
+				if _, err := client.Write(out); err != nil {
+					return
+				}
+				continue
+			}
+
 			_, nextBuf, err := forwardFrame(ur, client, buf, func(mt byte, payload []byte) {
 				stateMu.Lock()
 				if !ready {
