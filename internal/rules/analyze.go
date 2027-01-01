@@ -2,6 +2,7 @@ package rules
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/glacerous/pgseam/internal/sqllex"
 )
@@ -18,12 +19,19 @@ type Finding struct {
 	Fix      string `json:"fix"`
 }
 
-// ConnTracker tracks transaction and prepared-statement state for one client connection.
+type parsedStmt struct {
+	sql       string
+	stmts     []sqllex.Statement
+	backendID uint64
+}
+
+// ConnTracker tracks transaction, prepared-statement, and portal state for one client connection.
 type ConnTracker struct {
 	profile  Profile
-	inTx     bool
-	txByte   byte
+	txByte   byte // 'I' idle, 'T' in tx, 'E' failed tx
 	prepared map[string]struct{}
+	stmts    map[string]parsedStmt
+	portals  map[string]string
 }
 
 func NewConnTracker(p Profile) *ConnTracker {
@@ -31,13 +39,22 @@ func NewConnTracker(p Profile) *ConnTracker {
 		profile:  p,
 		txByte:   'I',
 		prepared: make(map[string]struct{}),
+		stmts:    make(map[string]parsedStmt),
+		portals:  make(map[string]string),
 	}
 }
 
 // SyncTxState updates transaction state from a backend ReadyForQuery ('Z') status byte.
 func (c *ConnTracker) SyncTxState(status byte) {
-	c.txByte = status
-	c.inTx = status == 'T' || status == 'E'
+	switch status {
+	case 'I', 'T', 'E':
+		c.txByte = status
+	}
+}
+
+// InTx reports whether the connection is currently inside a transaction block.
+func (c *ConnTracker) InTx() bool {
+	return c.txByte == 'T' || c.txByte == 'E'
 }
 
 // TxState returns a short label for reporting.
@@ -48,17 +65,20 @@ func (c *ConnTracker) TxState() string {
 	case 'E':
 		return "failed_tx"
 	default:
-		if c.inTx {
-			return "in_tx"
-		}
 		return "idle"
 	}
 }
 
-// OnClose removes a closed named prepared statement (kind == 'S').
+// OnClose removes a closed prepared statement ('S') or portal ('P').
 func (c *ConnTracker) OnClose(kind byte, name string) {
-	if kind == 'S' && name != "" {
-		delete(c.prepared, name)
+	switch kind {
+	case 'S':
+		if name != "" {
+			delete(c.prepared, name)
+		}
+		delete(c.stmts, name)
+	case 'P':
+		delete(c.portals, name)
 	}
 }
 
@@ -81,8 +101,10 @@ func (c *ConnTracker) OnSimpleQuery(sql string) []Finding {
 	return out
 }
 
-// OnParse inspects a PostgreSQL Extended Query Parse ('P') message.
-func (c *ConnTracker) OnParse(stmtName, sql string) []Finding {
+// OnParse inspects and caches a PostgreSQL Extended Query Parse ('P') message.
+// SQL-level hazard checks and tx-state transitions run at OnExecute so
+// prepared-but-unexecuted statements do not emit false positives.
+func (c *ConnTracker) OnParse(stmtName, sql string, backendID uint64) []Finding {
 	var out []Finding
 
 	if c.profile.MaxStmtBytes > 0 && len(sql) > c.profile.MaxStmtBytes {
@@ -118,7 +140,48 @@ func (c *ConnTracker) OnParse(stmtName, sql string) []Finding {
 		}
 	}
 
-	for _, stmt := range sqllex.SplitStatements(sql) {
+	c.stmts[stmtName] = parsedStmt{
+		sql:       sql,
+		stmts:     sqllex.SplitStatements(sql),
+		backendID: backendID,
+	}
+	return out
+}
+
+// OnBind binds portalName to stmtName and detects cross-backend named statement reuse.
+func (c *ConnTracker) OnBind(portalName, stmtName string, backendID uint64) []Finding {
+	c.portals[portalName] = stmtName
+	if stmtName == "" {
+		return nil
+	}
+	parsed, ok := c.stmts[stmtName]
+	if !ok {
+		return nil
+	}
+	if parsed.backendID != 0 && backendID != 0 && parsed.backendID != backendID {
+		return []Finding{c.finding(
+			"cross-tx-bind",
+			c.profile.DefaultSeverity,
+			parsed.sql,
+			fmt.Sprintf("named prepared statement %q parsed on backend=%d was bound on backend=%d after transaction swap", stmtName, parsed.backendID, backendID),
+			"Use unnamed statements (pgx QueryExecModeExec/SimpleProtocol) or close/re-prepare within the same transaction",
+		)}
+	}
+	return nil
+}
+
+// OnExecute analyzes the SQL of the statement bound to portalName and advances tx state.
+func (c *ConnTracker) OnExecute(portalName string) []Finding {
+	stmtName, ok := c.portals[portalName]
+	if !ok {
+		return nil
+	}
+	parsed, ok := c.stmts[stmtName]
+	if !ok {
+		return nil
+	}
+	var out []Finding
+	for _, stmt := range parsed.stmts {
 		out = append(out, c.analyzeStatement(stmt)...)
 		c.updateTxFromStmt(stmt.Tokens)
 	}
@@ -137,29 +200,42 @@ func (c *ConnTracker) finding(ruleID, severity, sql, msg, fix string) Finding {
 	}
 }
 
+func (c *ConnTracker) clearPrepared() {
+	clear(c.prepared)
+	clear(c.stmts)
+}
+
 func (c *ConnTracker) updateTxFromStmt(toks []sqllex.Token) {
 	if len(toks) == 0 || toks[0].Kind != sqllex.TokIdent {
 		return
 	}
 	switch toks[0].Lower {
 	case "begin":
-		c.inTx = true
 		c.txByte = 'T'
 	case "start":
 		if isIdent(toks, 1, "transaction") {
-			c.inTx = true
 			c.txByte = 'T'
 		}
-	case "commit", "end":
-		c.inTx = false
+	case "commit", "end", "abort":
+		if hasTokenSeq(toks, "and", "chain") {
+			c.txByte = 'T'
+			return
+		}
 		c.txByte = 'I'
 	case "rollback":
 		// ROLLBACK TO [SAVEPOINT] stays inside the current transaction.
 		if isIdent(toks, 1, "to") {
 			return
 		}
-		c.inTx = false
+		if hasTokenSeq(toks, "and", "chain") {
+			c.txByte = 'T'
+			return
+		}
 		c.txByte = 'I'
+	case "prepare":
+		if isIdent(toks, 1, "transaction") {
+			c.txByte = 'I'
+		}
 	}
 }
 
@@ -174,16 +250,57 @@ func (c *ConnTracker) analyzeStatement(stmt sqllex.Statement) []Finding {
 
 	if toks[0].Kind == sqllex.TokIdent {
 		switch toks[0].Lower {
-		case "prepare", "execute":
+		case "prepare":
+			if isIdent(toks, 1, "transaction") {
+				out = append(out, c.finding(
+					"prepare-transaction",
+					sev,
+					stmt.SQL,
+					"PREPARE TRANSACTION (2PC) is incompatible with transaction pooling and pins proxy sessions",
+					"Avoid two-phase commit over pooled connections; use a direct session connection if required",
+				))
+			} else {
+				out = append(out, c.finding(
+					"sql-prepare",
+					sev,
+					stmt.SQL,
+					"SQL-level prepare is tied to one backend session and breaks transaction pooling",
+					"Use unnamed protocol queries or parameterized driver calls instead of SQL PREPARE/EXECUTE",
+				))
+			}
+		case "execute":
 			out = append(out, c.finding(
 				"sql-prepare",
 				sev,
 				stmt.SQL,
-				fmt.Sprintf("SQL-level %s is tied to one backend session and breaks transaction pooling", toks[0].Lower),
+				"SQL-level execute is tied to one backend session and breaks transaction pooling",
 				"Use unnamed protocol queries or parameterized driver calls instead of SQL PREPARE/EXECUTE",
 			))
 		case "deallocate":
-			if !(c.profile.AllowDeallocateAll && isIdent(toks, 1, "all")) {
+			if isIdent(toks, 1, "all") {
+				c.clearPrepared()
+				if !c.profile.AllowDeallocateAll {
+					out = append(out, c.finding(
+						"sql-prepare",
+						sev,
+						stmt.SQL,
+						"SQL-level DEALLOCATE is tied to one backend session and breaks transaction pooling",
+						"Remove manual DEALLOCATE or switch driver to unnamed statements",
+					))
+				}
+			} else {
+				nameIdx := 1
+				if isIdent(toks, 1, "prepare") {
+					nameIdx = 2
+				}
+				if nameIdx < len(toks) && (toks[nameIdx].Kind == sqllex.TokIdent || toks[nameIdx].Kind == sqllex.TokQuotedIdent) {
+					name := toks[nameIdx].Raw
+					if toks[nameIdx].Kind == sqllex.TokQuotedIdent {
+						name = strings.Trim(name, `"`)
+					}
+					delete(c.prepared, name)
+					delete(c.stmts, name)
+				}
 				out = append(out, c.finding(
 					"sql-prepare",
 					sev,
@@ -194,7 +311,7 @@ func (c *ConnTracker) analyzeStatement(stmt sqllex.Statement) []Finding {
 			}
 		case "set":
 			if isIdent(toks, 1, "local") {
-				if !c.inTx {
+				if !c.InTx() {
 					out = append(out, c.finding(
 						"set-local-outside-tx",
 						"warn",
@@ -221,8 +338,16 @@ func (c *ConnTracker) analyzeStatement(stmt sqllex.Statement) []Finding {
 				"Use SET LOCAL inside transactions instead of session RESET",
 			))
 		case "create":
-			if isCreateTempTable(toks) {
-				if !hasTokenSeq(toks, "on", "commit", "drop") {
+			if kind, ok := createTempObjectKind(toks); ok {
+				if kind != "table" {
+					out = append(out, c.finding(
+						"temp-table",
+						sev,
+						stmt.SQL,
+						fmt.Sprintf("TEMP %s persists on a pooled backend session", strings.ToUpper(kind)),
+						"Avoid temporary objects on pooled connections or drop them explicitly within the same transaction",
+					))
+				} else if !hasTokenSeq(toks, "on", "commit", "drop") {
 					out = append(out, c.finding(
 						"temp-table",
 						sev,
@@ -230,7 +355,7 @@ func (c *ConnTracker) analyzeStatement(stmt sqllex.Statement) []Finding {
 						"TEMP TABLE without ON COMMIT DROP persists on a pooled backend session",
 						"Add ON COMMIT DROP and run inside an explicit BEGIN ... COMMIT block",
 					))
-				} else if !c.inTx {
+				} else if !c.InTx() {
 					out = append(out, c.finding(
 						"temp-table",
 						sev,
@@ -257,8 +382,19 @@ func (c *ConnTracker) analyzeStatement(stmt sqllex.Statement) []Finding {
 					"WITH HOLD cursor outlives the transaction and breaks transaction pooling",
 					"Use a regular cursor inside BEGIN ... COMMIT or paginate with WHERE/LIMIT",
 				))
+			} else if c.profile.Name == "rds-proxy" {
+				out = append(out, c.finding(
+					"cursor-declare",
+					"pin",
+					stmt.SQL,
+					"DECLARE cursor pins the AWS RDS Proxy session",
+					"Paginate with WHERE/LIMIT instead of declaring cursors over RDS Proxy",
+				))
 			}
 		case "discard":
+			if isIdent(toks, 1, "all") || isIdent(toks, 1, "plans") {
+				c.clearPrepared()
+			}
 			if !(c.profile.AllowDiscardAll && isIdent(toks, 1, "all")) {
 				out = append(out, c.finding(
 					"session-discard",
@@ -320,12 +456,12 @@ func (c *ConnTracker) scanFunctionCalls(stmtSQL string, toks []sqllex.Token) []F
 		}
 
 		if fn == "set_config" {
-			if arg, ok := nthCallArg(toks, i+1, 2); ok && isExplicitFalse(arg) {
+			if arg, ok := nthCallArg(toks, i+1, 2); ok && isExplicitFalseOrNull(arg) {
 				out = append(out, c.finding(
 					"session-set-config",
 					sev,
 					stmtSQL,
-					"set_config(..., is_local = false) mutates backend session state across pooled transactions",
+					"set_config(..., is_local = false/NULL) mutates backend session state across pooled transactions",
 					"Pass true as the 3rd argument: set_config(name, value, true) inside BEGIN ... COMMIT",
 				))
 			}
@@ -339,18 +475,26 @@ func isIdent(toks []sqllex.Token, idx int, want string) bool {
 	return idx < len(toks) && toks[idx].Kind == sqllex.TokIdent && toks[idx].Lower == want
 }
 
-func isCreateTempTable(toks []sqllex.Token) bool {
+func createTempObjectKind(toks []sqllex.Token) (string, bool) {
 	if !isIdent(toks, 0, "create") {
-		return false
+		return "", false
 	}
 	i := 1
 	if isIdent(toks, i, "local") || isIdent(toks, i, "global") {
 		i++
 	}
 	if !isIdent(toks, i, "temp") && !isIdent(toks, i, "temporary") {
-		return false
+		return "", false
 	}
-	return isIdent(toks, i+1, "table")
+	if i+1 >= len(toks) || toks[i+1].Kind != sqllex.TokIdent {
+		return "", false
+	}
+	switch toks[i+1].Lower {
+	case "table", "view", "sequence":
+		return toks[i+1].Lower, true
+	default:
+		return "", false
+	}
 }
 
 func hasTokenSeq(toks []sqllex.Token, seq ...string) bool {
@@ -403,19 +547,23 @@ func nthCallArg(toks []sqllex.Token, openIdx, wantIdx int) ([]sqllex.Token, bool
 	return nil, false
 }
 
-func isExplicitFalse(arg []sqllex.Token) bool {
+func isExplicitFalseOrNull(arg []sqllex.Token) bool {
 	if len(arg) != 1 {
 		return false
 	}
 	tok := arg[0]
 	switch tok.Kind {
 	case sqllex.TokIdent:
-		return tok.Lower == "false" || tok.Lower == "f" || tok.Lower == "off" || tok.Lower == "no" || tok.Lower == "n"
+		switch tok.Lower {
+		case "false", "f", "off", "no", "n", "null":
+			return true
+		}
 	case sqllex.TokNumber:
 		return tok.Raw == "0"
 	case sqllex.TokString:
-		switch tok.Lower {
-		case "'false'", "'f'", "'off'", "'0'", "'no'", "'n'":
+		inner := strings.TrimSpace(strings.Trim(tok.Lower, "'"))
+		switch inner {
+		case "false", "f", "off", "0", "no", "n":
 			return true
 		}
 	}

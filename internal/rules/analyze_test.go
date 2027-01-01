@@ -90,23 +90,23 @@ func TestRules_ProfileDifferences(t *testing.T) {
 	// Named Parse: fails on supavisor/strict/rds-proxy, allowed on hyperdrive, capped on pgbouncer.
 	for _, p := range []string{"supavisor", "strict", "rds-proxy"} {
 		tr := NewConnTracker(mustProfile(t, p))
-		assertRules(t, tr.OnParse("stmt_1", "SELECT $1"), "named-prepared-stmt")
+		assertRules(t, tr.OnParse("stmt_1", "SELECT $1", 1), "named-prepared-stmt")
 	}
 
 	hd := NewConnTracker(mustProfile(t, "hyperdrive"))
 	for i := 0; i < 50; i++ {
-		assertRules(t, hd.OnParse(fmt.Sprintf("s%d", i), "SELECT 1"))
+		assertRules(t, hd.OnParse(fmt.Sprintf("s%d", i), "SELECT 1", 1))
 	}
 
 	pgb := mustProfile(t, "pgbouncer")
 	pgb.MaxPrepared = 2
 	tr := NewConnTracker(pgb)
-	assertRules(t, tr.OnParse("s1", "SELECT 1"))
-	assertRules(t, tr.OnParse("s2", "SELECT 1"))
-	assertRules(t, tr.OnParse("s3", "SELECT 1"), "named-prepared-stmt")
+	assertRules(t, tr.OnParse("s1", "SELECT 1", 1))
+	assertRules(t, tr.OnParse("s2", "SELECT 1", 1))
+	assertRules(t, tr.OnParse("s3", "SELECT 1", 1), "named-prepared-stmt")
 	tr.OnClose('S', "s1")
 	tr.OnClose('S', "s3")
-	assertRules(t, tr.OnParse("s4", "SELECT 1"))
+	assertRules(t, tr.OnParse("s4", "SELECT 1", 1))
 
 	// DISCARD ALL & DEALLOCATE ALL allowed on pgbouncer/neon, rejected on supavisor.
 	for _, p := range []string{"pgbouncer", "neon"} {
@@ -129,4 +129,75 @@ func TestRules_ProfileDifferences(t *testing.T) {
 func TestRules_RollbackToSavepointStaysInTx(t *testing.T) {
 	tr := NewConnTracker(mustProfile(t, "supavisor"))
 	assertRules(t, tr.OnSimpleQuery("BEGIN; SAVEPOINT sp1; ROLLBACK TO SAVEPOINT sp1; SET LOCAL work_mem = '8MB'; COMMIT;"))
+}
+
+func TestRules_V2LifecycleAndEdgeCases(t *testing.T) {
+	t.Run("Parse does not mutate tx or fire set-local-outside-tx until Execute", func(t *testing.T) {
+		tr := NewConnTracker(mustProfile(t, "supavisor"))
+		assertRules(t, tr.OnParse("", "BEGIN", 1))
+		if tr.InTx() {
+			t.Fatalf("OnParse(BEGIN) must not enter tx")
+		}
+		assertRules(t, tr.OnBind("", "", 1))
+		assertRules(t, tr.OnExecute(""))
+		if !tr.InTx() {
+			t.Fatalf("OnExecute(BEGIN) should enter tx")
+		}
+
+		// Preparing SET LOCAL outside tx must not warn if executed inside tx.
+		tr2 := NewConnTracker(mustProfile(t, "hyperdrive"))
+		assertRules(t, tr2.OnParse("set_loc", "SET LOCAL work_mem = '4MB'", 1))
+		tr2.SyncTxState('T')
+		assertRules(t, tr2.OnBind("p1", "set_loc", 1))
+		assertRules(t, tr2.OnExecute("p1"))
+	})
+
+	t.Run("cross-tx-bind detected when backend changes", func(t *testing.T) {
+		tr := NewConnTracker(mustProfile(t, "hyperdrive"))
+		assertRules(t, tr.OnParse("s1", "SELECT $1", 1))
+		assertRules(t, tr.OnBind("", "s1", 1))
+		assertRules(t, tr.OnBind("", "s1", 2), "cross-tx-bind")
+	})
+
+	t.Run("ABORT, AND CHAIN, PREPARE TRANSACTION, temp view/sequence, set_config NULL/whitespace", func(t *testing.T) {
+		tr := NewConnTracker(mustProfile(t, "supavisor"))
+		assertRules(t, tr.OnSimpleQuery("BEGIN; COMMIT AND CHAIN; SET LOCAL work_mem = '1MB'; ABORT;"))
+		if tr.InTx() {
+			t.Fatalf("ABORT should exit tx")
+		}
+		assertRules(t, tr.OnSimpleQuery("BEGIN; ROLLBACK AND CHAIN; SET LOCAL work_mem = '1MB'; COMMIT;"))
+		assertRules(t, tr.OnSimpleQuery("BEGIN; PREPARE TRANSACTION 'gid1';"), "prepare-transaction")
+		if tr.InTx() {
+			t.Fatalf("PREPARE TRANSACTION should leave tx state")
+		}
+		assertRules(t, tr.OnSimpleQuery("CREATE TEMP VIEW tv AS SELECT 1;"), "temp-table")
+		assertRules(t, tr.OnSimpleQuery("CREATE TEMPORARY SEQUENCE ts;"), "temp-table")
+		assertRules(t, tr.OnSimpleQuery("SELECT set_config('app.k', 'v', NULL);"), "session-set-config")
+		assertRules(t, tr.OnSimpleQuery("SELECT set_config('app.k', 'v', ' false ');"), "session-set-config")
+	})
+
+	t.Run("DISCARD ALL and DEALLOCATE ALL clear prepared cache", func(t *testing.T) {
+		pgb := mustProfile(t, "pgbouncer")
+		pgb.MaxPrepared = 2
+		tr := NewConnTracker(pgb)
+		assertRules(t, tr.OnParse("s1", "SELECT 1", 1))
+		assertRules(t, tr.OnParse("s2", "SELECT 1", 1))
+		assertRules(t, tr.OnSimpleQuery("DISCARD ALL;"))
+		assertRules(t, tr.OnParse("s3", "SELECT 1", 1))
+		assertRules(t, tr.OnParse("s4", "SELECT 1", 1))
+		assertRules(t, tr.OnSimpleQuery("DEALLOCATE ALL;"))
+		assertRules(t, tr.OnParse("s5", "SELECT 1", 1))
+	})
+
+	t.Run("rds-proxy pins on regular DECLARE cursor, not SET LOCAL", func(t *testing.T) {
+		rds := NewConnTracker(mustProfile(t, "rds-proxy"))
+		f := rds.OnSimpleQuery("BEGIN; SET LOCAL search_path = public; DECLARE c CURSOR FOR SELECT 1; COMMIT;")
+		assertRules(t, f, "cursor-declare")
+		if f[0].Severity != "pin" {
+			t.Fatalf("got severity %q, want pin", f[0].Severity)
+		}
+
+		sup := NewConnTracker(mustProfile(t, "supavisor"))
+		assertRules(t, sup.OnSimpleQuery("BEGIN; DECLARE c CURSOR FOR SELECT 1; COMMIT;"))
+	})
 }

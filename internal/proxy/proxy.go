@@ -261,7 +261,7 @@ func (p *Proxy) handleClient(client net.Conn) {
 				case 'P':
 					if name, sql, ok := parseParsePayload(payload); ok {
 						p.qryCount.Add(1)
-						fs := tracker.OnParse(name, sql)
+						fs := tracker.OnParse(name, sql, 0)
 						p.recordFindings(connID, fs)
 					}
 				case 'C':
