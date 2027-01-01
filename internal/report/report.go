@@ -76,8 +76,9 @@ func WriteFindingLine(w io.Writer, f rules.Finding, redact bool) error {
 func normalizeSQL(s string) string {
 	fields := strings.Fields(s)
 	out := strings.Join(fields, " ")
-	if len(out) > maxSQLDisplayLen {
-		return out[:maxSQLDisplayLen-3] + "..."
+	runes := []rune(out)
+	if len(runes) > maxSQLDisplayLen {
+		return string(runes[:maxSQLDisplayLen-3]) + "..."
 	}
 	return out
 }

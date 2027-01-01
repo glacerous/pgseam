@@ -33,6 +33,8 @@ type Stats struct {
 type Proxy struct {
 	ln        net.Listener
 	opts      Options
+	ctx       context.Context
+	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	nextID    atomic.Uint64
 	connCount atomic.Uint64
@@ -53,9 +55,12 @@ func Start(opts Options) (*Proxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", opts.ListenAddr, err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	p := &Proxy{
 		ln:     ln,
 		opts:   opts,
+		ctx:    ctx,
+		cancel: cancel,
 		active: make(map[net.Conn]struct{}),
 	}
 	p.wg.Add(1)
@@ -92,6 +97,7 @@ func (p *Proxy) Close(ctx context.Context) error {
 	p.closed = true
 	p.mu.Unlock()
 
+	p.cancel()
 	err := p.ln.Close()
 
 	done := make(chan struct{})
@@ -180,7 +186,7 @@ func (p *Proxy) handleClient(client net.Conn) {
 				return
 			}
 		case cancelRequestCode:
-			up, err := dialUpstream(context.Background(), p.opts.Upstream)
+			up, err := dialUpstream(p.ctx, p.opts.Upstream)
 			if err != nil {
 				return
 			}
@@ -189,18 +195,22 @@ func (p *Proxy) handleClient(client net.Conn) {
 			p.untrackConn(up)
 			_ = up.Close()
 			return
-		case protocolV3:
-			startupRaw = raw
 		default:
-			return
+			if code>>16 == 3 {
+				startupRaw = raw
+			} else {
+				_ = writeErrorResponse(client, "FATAL", "0A000", fmt.Sprintf("unsupported protocol code %d", code))
+				return
+			}
 		}
 		if startupRaw != nil {
 			break
 		}
 	}
 
-	upstream, err := dialUpstream(context.Background(), p.opts.Upstream)
+	upstream, err := dialUpstream(p.ctx, p.opts.Upstream)
 	if err != nil {
+		_ = writeErrorResponse(client, "FATAL", "08006", err.Error())
 		return
 	}
 	p.trackConn(upstream)
@@ -263,6 +273,12 @@ func (p *Proxy) handleClient(client net.Conn) {
 			stateMu.Unlock()
 
 			if _, err := upstream.Write(raw); err != nil {
+				return
+			}
+			if msgType == 'X' {
+				if tc, ok := upstream.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
 				return
 			}
 		}

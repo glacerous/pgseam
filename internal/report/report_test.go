@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/glacerous/pgseam/internal/rules"
 )
@@ -51,5 +52,19 @@ func TestWriteJSONAndText_Redact(t *testing.T) {
 	}
 	if decoded.Violations != 1 || strings.Contains(decoded.Findings[0].SQL, "tok123") {
 		t.Fatalf("unexpected json output: %s", js.String())
+	}
+}
+
+func TestNormalizeSQL_UTF8SafeTruncation(t *testing.T) {
+	in := "SELECT '" + strings.Repeat("é", maxSQLDisplayLen) + "'"
+	out := normalizeSQL(in)
+	if !utf8.ValidString(out) {
+		t.Fatalf("normalizeSQL produced invalid UTF-8: %q", out)
+	}
+	if !strings.HasSuffix(out, "...") {
+		t.Fatalf("expected ellipsis suffix, got: %q", out)
+	}
+	if len([]rune(out)) != maxSQLDisplayLen {
+		t.Fatalf("got %d runes, want %d", len([]rune(out)), maxSQLDisplayLen)
 	}
 }

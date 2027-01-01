@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -25,11 +27,16 @@ const (
 	maxFrameSize   = 64 << 20 // 64 MiB
 )
 
-// UpstreamConfig holds the TCP and TLS settings for the target Postgres server.
+// UpstreamConfig holds the TCP, auth, and TLS settings for the target Postgres server.
 type UpstreamConfig struct {
-	Host    string
-	Port    string
-	SSLMode string
+	Host        string
+	Port        string
+	User        string
+	Password    string
+	Database    string
+	SSLMode     string
+	SSLRootCert string
+	Options     string
 }
 
 func readStartupPacket(r io.Reader) (code uint32, raw []byte, err error) {
@@ -99,9 +106,89 @@ func parseClosePayload(payload []byte) (kind byte, name string, ok bool) {
 func parseSimpleQueryPayload(payload []byte) (query string, ok bool) {
 	i := bytes.IndexByte(payload, 0)
 	if i < 0 {
-		return string(payload), true
+		return "", false
 	}
 	return string(payload[:i]), true
+}
+
+func writeErrorResponse(w io.Writer, severity, code, msg string) error {
+	var body bytes.Buffer
+	body.WriteByte('S')
+	body.WriteString(severity)
+	body.WriteByte(0)
+	body.WriteByte('V')
+	body.WriteString(severity)
+	body.WriteByte(0)
+	body.WriteByte('C')
+	body.WriteString(code)
+	body.WriteByte(0)
+	body.WriteByte('M')
+	body.WriteString(msg)
+	body.WriteByte(0)
+	body.WriteByte(0)
+
+	var hdr [5]byte
+	hdr[0] = 'E'
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(4+body.Len()))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(body.Bytes())
+	return err
+}
+
+func writeNegotiateProtocolVersion(w io.Writer, minor uint32) error {
+	var buf [13]byte
+	buf[0] = 'v'
+	binary.BigEndian.PutUint32(buf[1:5], 12)
+	binary.BigEndian.PutUint32(buf[5:9], minor)
+	binary.BigEndian.PutUint32(buf[9:13], 0)
+	_, err := w.Write(buf[:])
+	return err
+}
+
+func buildUpstreamTLSConfig(cfg UpstreamConfig) (*tls.Config, error) {
+	mode := strings.ToLower(cfg.SSLMode)
+	var rootPool *x509.CertPool
+	if cfg.SSLRootCert != "" {
+		pemData, err := os.ReadFile(cfg.SSLRootCert)
+		if err != nil {
+			return nil, fmt.Errorf("read sslrootcert %q: %w", cfg.SSLRootCert, err)
+		}
+		rootPool = x509.NewCertPool()
+		if !rootPool.AppendCertsFromPEM(pemData) {
+			return nil, fmt.Errorf("parse sslrootcert %q: no valid certificates", cfg.SSLRootCert)
+		}
+	}
+
+	tlsCfg := &tls.Config{
+		RootCAs: rootPool,
+	}
+	switch mode {
+	case "require", "prefer":
+		tlsCfg.ServerName = cfg.Host
+		tlsCfg.InsecureSkipVerify = true
+	case "verify-ca":
+		// libpq verify-ca checks the certificate chain against RootCAs without enforcing hostname match.
+		tlsCfg.InsecureSkipVerify = true
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return fmt.Errorf("server presented no certificates")
+			}
+			intermediates := x509.NewCertPool()
+			for _, cert := range cs.PeerCertificates[1:] {
+				intermediates.AddCert(cert)
+			}
+			_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+				Roots:         rootPool,
+				Intermediates: intermediates,
+			})
+			return err
+		}
+	case "verify-full":
+		tlsCfg.ServerName = cfg.Host
+	}
+	return tlsCfg, nil
 }
 
 func dialUpstream(ctx context.Context, cfg UpstreamConfig) (net.Conn, error) {
@@ -112,8 +199,9 @@ func dialUpstream(ctx context.Context, cfg UpstreamConfig) (net.Conn, error) {
 		return nil, fmt.Errorf("dial upstream %s: %w", addr, err)
 	}
 
-	switch strings.ToLower(cfg.SSLMode) {
-	case "require", "verify-ca", "verify-full":
+	mode := strings.ToLower(cfg.SSLMode)
+	switch mode {
+	case "require", "prefer", "verify-ca", "verify-full":
 		var req [8]byte
 		binary.BigEndian.PutUint32(req[0:4], 8)
 		binary.BigEndian.PutUint32(req[4:8], sslRequestCode)
@@ -126,13 +214,17 @@ func dialUpstream(ctx context.Context, cfg UpstreamConfig) (net.Conn, error) {
 			conn.Close()
 			return nil, fmt.Errorf("read upstream SSLRequest reply: %w", err)
 		}
+		if resp[0] == 'N' && mode == "prefer" {
+			return conn, nil
+		}
 		if resp[0] != 'S' {
 			conn.Close()
 			return nil, fmt.Errorf("upstream %s rejected SSL (reply %q)", addr, resp[0])
 		}
-		tlsCfg := &tls.Config{
-			ServerName:         cfg.Host,
-			InsecureSkipVerify: strings.EqualFold(cfg.SSLMode, "require"),
+		tlsCfg, err := buildUpstreamTLSConfig(cfg)
+		if err != nil {
+			conn.Close()
+			return nil, err
 		}
 		tlsConn := tls.Client(conn, tlsCfg)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
@@ -145,7 +237,7 @@ func dialUpstream(ctx context.Context, cfg UpstreamConfig) (net.Conn, error) {
 	return conn, nil
 }
 
-// ParseUpstreamDSN extracts host, port, and sslmode from a Postgres URI or keyword/value DSN.
+// ParseUpstreamDSN extracts connection, auth, and TLS fields from a Postgres URI or keyword/value DSN.
 func ParseUpstreamDSN(dsn string) (UpstreamConfig, error) {
 	trimmed := strings.TrimSpace(dsn)
 	if trimmed == "" {
@@ -165,10 +257,22 @@ func ParseUpstreamDSN(dsn string) (UpstreamConfig, error) {
 		if port == "" {
 			port = "5432"
 		}
+		var user, pass string
+		if u.User != nil {
+			user = u.User.Username()
+			pass, _ = u.User.Password()
+		}
+		db := strings.TrimPrefix(u.Path, "/")
+		q := u.Query()
 		return UpstreamConfig{
-			Host:    host,
-			Port:    port,
-			SSLMode: u.Query().Get("sslmode"),
+			Host:        host,
+			Port:        port,
+			User:        user,
+			Password:    pass,
+			Database:    db,
+			SSLMode:     q.Get("sslmode"),
+			SSLRootCert: q.Get("sslrootcert"),
+			Options:     q.Get("options"),
 		}, nil
 	}
 
@@ -187,8 +291,18 @@ func ParseUpstreamDSN(dsn string) (UpstreamConfig, error) {
 			if kv.val != "" {
 				cfg.Port = kv.val
 			}
+		case "user":
+			cfg.User = kv.val
+		case "password":
+			cfg.Password = kv.val
+		case "dbname":
+			cfg.Database = kv.val
 		case "sslmode":
 			cfg.SSLMode = kv.val
+		case "sslrootcert":
+			cfg.SSLRootCert = kv.val
+		case "options":
+			cfg.Options = kv.val
 		}
 	}
 	return cfg, nil

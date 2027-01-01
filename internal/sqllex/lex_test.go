@@ -96,3 +96,30 @@ func TestRedactLiterals(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestLex_TrailingBackslashNoPanic(t *testing.T) {
+	toks := Lex(`E'abc\`)
+	if len(toks) != 1 || toks[0].Kind != TokString || toks[0].Raw != `E'abc\` {
+		t.Fatalf("unexpected tokens: %+v", toks)
+	}
+}
+
+func TestLex_RangeDots(t *testing.T) {
+	toks := Lex("SELECT 1..2, 3.14")
+	// SELECT, 1, ., ., 2, ,, 3.14
+	if len(toks) != 7 {
+		t.Fatalf("got %d tokens, want 7: %+v", len(toks), toks)
+	}
+	if toks[1].Kind != TokNumber || toks[1].Raw != "1" {
+		t.Fatalf("tok[1] = %+v, want 1", toks[1])
+	}
+	if toks[2].Kind != TokDot || toks[3].Kind != TokDot {
+		t.Fatalf("expected two dots, got %+v %+v", toks[2], toks[3])
+	}
+	if toks[4].Kind != TokNumber || toks[4].Raw != "2" {
+		t.Fatalf("tok[4] = %+v, want 2", toks[4])
+	}
+	if toks[6].Kind != TokNumber || toks[6].Raw != "3.14" {
+		t.Fatalf("tok[6] = %+v, want 3.14", toks[6])
+	}
+}

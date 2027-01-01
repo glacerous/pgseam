@@ -157,8 +157,18 @@ func Lex(sql string) []Token {
 		if isDigit(c) {
 			start := i
 			i++
-			for i < n && (isDigit(sql[i]) || sql[i] == '.') {
-				i++
+			hasDot := false
+			for i < n {
+				if isDigit(sql[i]) {
+					i++
+					continue
+				}
+				if sql[i] == '.' && !hasDot && i+1 < n && isDigit(sql[i+1]) {
+					hasDot = true
+					i++
+					continue
+				}
+				break
 			}
 			raw := sql[start:i]
 			toks = append(toks, Token{Kind: TokNumber, Raw: raw, Lower: raw, Start: start, End: i})
@@ -264,8 +274,11 @@ func scanEscapeString(sql string, i int) int {
 	n := len(sql)
 	for i < n {
 		if sql[i] == '\\' {
-			i += 2
-			continue
+			if i+1 < n {
+				i += 2
+				continue
+			}
+			return n
 		}
 		if sql[i] == '\'' {
 			if i+1 < n && sql[i+1] == '\'' {
