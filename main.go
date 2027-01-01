@@ -112,6 +112,8 @@ func cmdRun(args []string) int {
 	upstreamDSN := fs.String("upstream", "", "upstream Postgres DSN (defaults to $DATABASE_URL or --env var)")
 	envKey := fs.String("env", "DATABASE_URL", "environment variable injected into child process")
 	maxPrepared := fs.Int("max-prepared", -2, "override profile max prepared statements (-1 unlimited, 0 disallow, >0 cap)")
+	poolSize := fs.Int("pool-size", 0, "bounded upstream backend pool size (0 = 1:1 pass-through)")
+	shuffleBackends := fs.Bool("shuffle-backends", false, "swap upstream backend on every ReadyForQuery('I') (implies --pool-size 2)")
 	format := fs.String("format", "text", "report format (text, json)")
 	reportOut := fs.String("report-out", "", "write report to file path (default stderr)")
 	redact := fs.Bool("redact", false, "redact string literals in reported SQL")
@@ -151,9 +153,11 @@ func cmdRun(args []string) int {
 	}
 
 	px, err := proxy.Start(proxy.Options{
-		ListenAddr: "127.0.0.1:0",
-		Upstream:   upCfg,
-		Profile:    prof,
+		ListenAddr:      "127.0.0.1:0",
+		Upstream:        upCfg,
+		Profile:         prof,
+		PoolSize:        *poolSize,
+		ShuffleBackends: *shuffleBackends,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pgseam run: %v\n", err)
@@ -195,6 +199,7 @@ func cmdRun(args []string) int {
 		Upstream:    proxy.RedactDSN(dsn),
 		Connections: st.Connections,
 		Queries:     st.Queries,
+		Pins:        st.Pins,
 		Findings:    st.Findings,
 	}
 	if err := writeReport(*reportOut, *format, summary, *redact); err != nil {
@@ -217,6 +222,8 @@ func cmdProxy(args []string) int {
 	profileName := fs.String("profile", "supavisor", "pooler profile (supavisor, pgbouncer, neon, hyperdrive, rds-proxy, strict)")
 	upstreamDSN := fs.String("upstream", "", "upstream Postgres DSN (defaults to $DATABASE_URL)")
 	maxPrepared := fs.Int("max-prepared", -2, "override profile max prepared statements (-1 unlimited, 0 disallow, >0 cap)")
+	poolSize := fs.Int("pool-size", 0, "bounded upstream backend pool size (0 = 1:1 pass-through)")
+	shuffleBackends := fs.Bool("shuffle-backends", false, "swap upstream backend on every ReadyForQuery('I') (implies --pool-size 2)")
 	format := fs.String("format", "text", "summary report format (text, json)")
 	redact := fs.Bool("redact", false, "redact string literals in reported SQL")
 	failOnViolation := fs.Bool("fail-on-violation", false, "exit 1 on shutdown if violations were detected")
@@ -245,9 +252,11 @@ func cmdProxy(args []string) int {
 	}
 
 	px, err := proxy.Start(proxy.Options{
-		ListenAddr: *listen,
-		Upstream:   upCfg,
-		Profile:    prof,
+		ListenAddr:      *listen,
+		Upstream:        upCfg,
+		Profile:         prof,
+		PoolSize:        *poolSize,
+		ShuffleBackends: *shuffleBackends,
 		OnFinding: func(f rules.Finding) {
 			if strings.ToLower(*format) != "json" {
 				_ = report.WriteFindingLine(os.Stderr, f, *redact)
@@ -276,6 +285,7 @@ func cmdProxy(args []string) int {
 		Upstream:    proxy.RedactDSN(dsn),
 		Connections: st.Connections,
 		Queries:     st.Queries,
+		Pins:        st.Pins,
 		Findings:    st.Findings,
 	}
 	if err := writeReport("", *format, summary, *redact); err != nil {

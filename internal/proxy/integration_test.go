@@ -13,6 +13,7 @@ import (
 
 	"github.com/glacerous/pgseam/internal/rules"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func freeTCPPort(t *testing.T) int {
@@ -276,4 +277,321 @@ func TestIntegration_PgxAndSessionLeaks(t *testing.T) {
 			t.Fatalf("expected 0 findings on supavisor, got %+v", st.Findings)
 		}
 	})
+}
+
+func startTestProxyWithOpts(t *testing.T, opts Options) (*Proxy, string) {
+	t.Helper()
+	if opts.ListenAddr == "" {
+		opts.ListenAddr = "127.0.0.1:0"
+	}
+	px, err := Start(opts)
+	if err != nil {
+		t.Fatalf("Start proxy: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = px.Close(ctx)
+	})
+	return px, px.Addr()
+}
+
+func startTempPostgresAuth(t *testing.T, authMethod, password string) string {
+	t.Helper()
+	initdbBin, err := exec.LookPath("initdb")
+	if err != nil {
+		t.Skip("initdb not found in PATH")
+	}
+	pgCtlBin, err := exec.LookPath("pg_ctl")
+	if err != nil {
+		t.Skip("pg_ctl not found in PATH")
+	}
+
+	baseDir := filepath.Join("..", "..", ".tmp-pgtest")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", baseDir, err)
+	}
+	rootDir, err := os.MkdirTemp(baseDir, "pgauth-*")
+	if err != nil {
+		t.Fatalf("mkdtemp: %v", err)
+	}
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	absDir := filepath.Join(absRoot, "data")
+	pwFile := filepath.Join(absRoot, "pw.txt")
+	if err := os.WriteFile(pwFile, []byte(password+"\n"), 0o600); err != nil {
+		t.Fatalf("write pwfile: %v", err)
+	}
+
+	initLog := filepath.Join(absRoot, "initdb.log")
+	f, err := os.Create(initLog)
+	if err != nil {
+		t.Fatalf("create initdb log: %v", err)
+	}
+	initCmd := exec.Command(initdbBin, "-A", authMethod, "-U", "postgres", "--pwfile", pwFile, "--no-locale", "-E", "UTF8", "-D", absDir)
+	initCmd.Stdout = f
+	initCmd.Stderr = f
+	initErr := initCmd.Run()
+	_ = f.Close()
+	if initErr != nil {
+		out, _ := os.ReadFile(initLog)
+		_ = os.RemoveAll(absRoot)
+		t.Fatalf("initdb (%s) failed: %v\n%s", authMethod, initErr, string(out))
+	}
+
+	// Ensure password_encryption matches md5 when testing md5 on PG 18.
+	if authMethod == "md5" {
+		confPath := filepath.Join(absDir, "postgresql.conf")
+		if b, err := os.ReadFile(confPath); err == nil {
+			_ = os.WriteFile(confPath, append(b, []byte("\npassword_encryption = md5\n")...), 0o644)
+		}
+	}
+
+	port := freeTCPPort(t)
+	pgLog := filepath.Join(absRoot, "postgres.log")
+	pgOpts := fmt.Sprintf("-p %d -h 127.0.0.1 -k %s", port, absRoot)
+	startCmd := exec.Command(pgCtlBin, "-D", absDir, "-l", pgLog, "-o", pgOpts, "start")
+	startCmd.Stdout = nil
+	startCmd.Stderr = nil
+	if err := startCmd.Run(); err != nil {
+		out, _ := os.ReadFile(pgLog)
+		_ = os.RemoveAll(absRoot)
+		t.Fatalf("pg_ctl start (%s) failed: %v\n%s", authMethod, err, string(out))
+	}
+
+	t.Cleanup(func() {
+		stopCmd := exec.Command(pgCtlBin, "-D", absDir, "-m", "immediate", "stop")
+		stopCmd.Stdout = nil
+		stopCmd.Stderr = nil
+		_ = stopCmd.Run()
+		_ = os.RemoveAll(absRoot)
+	})
+
+	return fmt.Sprintf("postgres://postgres:%s@127.0.0.1:%d/postgres?sslmode=disable", password, port)
+}
+
+func TestIntegration_ShuffleBackendChaos(t *testing.T) {
+	upstream := startTempPostgres(t)
+	upCfg, err := ParseUpstreamDSN(upstream)
+	if err != nil {
+		t.Fatalf("ParseUpstreamDSN: %v", err)
+	}
+	prof, _ := rules.GetProfile("hyperdrive")
+	px, addr := startTestProxyWithOpts(t, Options{
+		Upstream:        upCfg,
+		Profile:         prof,
+		PoolSize:        2,
+		ShuffleBackends: true,
+	})
+	dsn, err := RewriteDSN(upstream, addr)
+	if err != nil {
+		t.Fatalf("RewriteDSN: %v", err)
+	}
+	ctx := context.Background()
+
+	t.Run("unnamed QueryExecModeExec alternates backends with 0 findings", func(t *testing.T) {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer conn.Close(ctx)
+
+		var pid1, pid2 int32
+		if err := conn.QueryRow(ctx, "SELECT pg_backend_pid()", pgx.QueryExecModeExec).Scan(&pid1); err != nil {
+			t.Fatalf("q1: %v", err)
+		}
+		if err := conn.QueryRow(ctx, "SELECT pg_backend_pid()", pgx.QueryExecModeExec).Scan(&pid2); err != nil {
+			t.Fatalf("q2: %v", err)
+		}
+		if pid1 == pid2 {
+			t.Fatalf("expected shuffled backends, got same pid %d", pid1)
+		}
+	})
+
+	t.Run("default pgx named statement fails live with 26000 and cross-tx-bind", func(t *testing.T) {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer conn.Close(ctx)
+
+		var n int
+		err = conn.QueryRow(ctx, "SELECT $1::int + 10", 5).Scan(&n)
+		if err == nil {
+			// If first call succeeded (same-tx Parse+Bind), second call must fail after shuffle.
+			err = conn.QueryRow(ctx, "SELECT $1::int + 10", 6).Scan(&n)
+		}
+		if err == nil {
+			t.Fatalf("expected 26000 prepared statement error after shuffle")
+		}
+		var pgErr *pgconn.PgError
+		if !strings.Contains(err.Error(), "26000") && !(errorsAs(err, &pgErr) && pgErr.Code == "26000") {
+			t.Fatalf("expected SQLSTATE 26000, got: %v", err)
+		}
+		if !hasRule(px.Stats().Findings, "cross-tx-bind") {
+			t.Fatalf("expected cross-tx-bind finding, got: %+v", px.Stats().Findings)
+		}
+	})
+
+	t.Run("SET search_path leak does not persist across swapped backend", func(t *testing.T) {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer conn.Close(ctx)
+
+		if _, err := conn.Exec(ctx, "SET application_name = 'leaked_app'", pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatalf("set: %v", err)
+		}
+		var app string
+		if err := conn.QueryRow(ctx, "SHOW application_name", pgx.QueryExecModeExec).Scan(&app); err != nil {
+			t.Fatalf("show: %v", err)
+		}
+		if app == "leaked_app" {
+			t.Fatalf("expected swapped backend without leaked_app, got %q", app)
+		}
+	})
+
+	t.Run("CopyFrom stays pinned cleanly", func(t *testing.T) {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer conn.Close(ctx)
+
+		if _, err := conn.Exec(ctx, "CREATE TABLE IF NOT EXISTS copy_test(id int, name text)", pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		rows := [][]any{{1, "a"}, {2, "b"}, {3, "c"}}
+		n, err := conn.CopyFrom(ctx, pgx.Identifier{"copy_test"}, []string{"id", "name"}, pgx.CopyFromRows(rows))
+		if err != nil || n != 3 {
+			t.Fatalf("CopyFrom got n=%d err=%v", n, err)
+		}
+	})
+
+	t.Run("CancelRequest cancels active pg_sleep via virtualized BackendKeyData", func(t *testing.T) {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer conn.Close(ctx)
+
+		qCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err = conn.Exec(qCtx, "SELECT pg_sleep(10)", pgx.QueryExecModeSimpleProtocol)
+		if err == nil {
+			t.Fatalf("expected canceled pg_sleep error")
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("CancelRequest took too long (%v); query was likely not canceled", elapsed)
+		}
+		// Ensure pool remains usable after cancellation (pgx closes conn on context timeout).
+		conn2, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("post-cancel reconnect failed: %v", err)
+		}
+		defer conn2.Close(ctx)
+		var ok int
+		if err := conn2.QueryRow(ctx, "SELECT 1", pgx.QueryExecModeExec).Scan(&ok); err != nil || ok != 1 {
+			t.Fatalf("post-cancel query failed: ok=%d err=%v", ok, err)
+		}
+	})
+
+	t.Run("mid-transaction disconnect leaves pool healthy", func(t *testing.T) {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		if _, err := conn.Exec(ctx, "BEGIN", pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		_ = conn.PgConn().Conn().Close()
+
+		conn2, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("reconnect: %v", err)
+		}
+		defer conn2.Close(ctx)
+		var v int
+		if err := conn2.QueryRow(ctx, "SELECT 99", pgx.QueryExecModeExec).Scan(&v); err != nil || v != 99 {
+			t.Fatalf("health check failed: v=%d err=%v", v, err)
+		}
+	})
+
+	t.Run("pgx Batch pipeline with error recovers at Sync", func(t *testing.T) {
+		cfg, err := pgx.ParseConfig(dsn)
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		cfg.DefaultQueryExecMode = pgx.QueryExecModeExec
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer conn.Close(ctx)
+
+		batch := &pgx.Batch{}
+		batch.Queue("SELECT 1")
+		batch.Queue("SELECT definitely_missing_column")
+		batch.Queue("SELECT 2")
+
+		br := conn.SendBatch(ctx, batch)
+		var v int
+		if err := br.QueryRow().Scan(&v); err != nil || v != 1 {
+			t.Fatalf("batch[0] got v=%d err=%v", v, err)
+		}
+		if err := br.QueryRow().Scan(&v); err == nil {
+			t.Fatalf("batch[1] expected error")
+		}
+		_ = br.Close()
+
+		if err := conn.QueryRow(ctx, "SELECT 7", pgx.QueryExecModeExec).Scan(&v); err != nil || v != 7 {
+			t.Fatalf("post-batch query failed: v=%d err=%v", v, err)
+		}
+	})
+}
+
+func errorsAs(err error, target any) bool {
+	if pgErr, ok := err.(*pgconn.PgError); ok {
+		if ptr, ok := target.(**pgconn.PgError); ok {
+			*ptr = pgErr
+			return true
+		}
+	}
+	return false
+}
+
+func TestIntegration_PoolAuthSCRAMAndMD5(t *testing.T) {
+	for _, method := range []string{"scram-sha-256", "md5"} {
+		t.Run(method, func(t *testing.T) {
+			upstream := startTempPostgresAuth(t, method, "testpass123")
+			upCfg, err := ParseUpstreamDSN(upstream)
+			if err != nil {
+				t.Fatalf("ParseUpstreamDSN: %v", err)
+			}
+			prof, _ := rules.GetProfile("supavisor")
+			_, addr := startTestProxyWithOpts(t, Options{
+				Upstream:        upCfg,
+				Profile:         prof,
+				PoolSize:        2,
+				ShuffleBackends: true,
+			})
+			dsn, err := RewriteDSN(upstream, addr)
+			if err != nil {
+				t.Fatalf("RewriteDSN: %v", err)
+			}
+			conn, err := pgx.Connect(context.Background(), dsn)
+			if err != nil {
+				t.Fatalf("connect (%s): %v", method, err)
+			}
+			defer conn.Close(context.Background())
+			var n int
+			if err := conn.QueryRow(context.Background(), "SELECT 42", pgx.QueryExecModeExec).Scan(&n); err != nil || n != 42 {
+				t.Fatalf("query (%s): n=%d err=%v", method, n, err)
+			}
+		})
+	}
 }

@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -16,10 +17,12 @@ import (
 
 // Options configures a Proxy instance.
 type Options struct {
-	ListenAddr string
-	Upstream   UpstreamConfig
-	Profile    rules.Profile
-	OnFinding  func(rules.Finding)
+	ListenAddr      string
+	Upstream        UpstreamConfig
+	Profile         rules.Profile
+	PoolSize        int  // 0 = 1:1 pass-through; >0 = bounded backend pool
+	ShuffleBackends bool // swap backends on every ReadyForQuery('I'); implies PoolSize=2 if 0
+	OnFinding       func(rules.Finding)
 }
 
 // Stats holds aggregate counts and findings collected by the proxy.
@@ -41,6 +44,8 @@ type Proxy struct {
 	nextID    atomic.Uint64
 	connCount atomic.Uint64
 	qryCount  atomic.Uint64
+	pool      *backendPool
+	cancels   *cancelTable
 
 	mu       sync.Mutex
 	closed   bool
@@ -54,6 +59,12 @@ func Start(opts Options) (*Proxy, error) {
 	if opts.ListenAddr == "" {
 		opts.ListenAddr = "127.0.0.1:0"
 	}
+	if opts.ShuffleBackends && opts.PoolSize <= 0 {
+		opts.PoolSize = 2
+	}
+	if opts.PoolSize > 0 && !isLoopbackListenAddr(opts.ListenAddr) {
+		return nil, fmt.Errorf("refusing pooled/shuffle mode on non-loopback address %q (proxy authenticates clients with trust locally)", opts.ListenAddr)
+	}
 	ln, err := net.Listen("tcp", opts.ListenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", opts.ListenAddr, err)
@@ -65,6 +76,10 @@ func Start(opts Options) (*Proxy, error) {
 		ctx:    ctx,
 		cancel: cancel,
 		active: make(map[net.Conn]struct{}),
+	}
+	if opts.PoolSize > 0 {
+		p.pool = newBackendPool(opts.Upstream, opts.PoolSize, opts.ShuffleBackends)
+		p.cancels = newCancelTable()
 	}
 	p.wg.Add(1)
 	go p.acceptLoop()
@@ -104,6 +119,9 @@ func (p *Proxy) Close(ctx context.Context) error {
 	p.mu.Unlock()
 
 	p.cancel()
+	if p.pool != nil {
+		p.pool.closeAll()
+	}
 	err := p.ln.Close()
 
 	done := make(chan struct{})
@@ -201,17 +219,34 @@ func (p *Proxy) handleClient(client net.Conn) {
 				return
 			}
 		case cancelRequestCode:
+			cancelRaw := raw
+			if p.cancels != nil {
+				if len(raw) < 12 {
+					return
+				}
+				proxyPID := binary.BigEndian.Uint32(raw[8:12])
+				realPID, realSecret, ok := p.cancels.lookup(proxyPID, raw[12:])
+				if !ok {
+					return
+				}
+				cancelRaw = buildCancelPacket(realPID, realSecret)
+			}
 			up, err := dialUpstream(p.ctx, p.opts.Upstream)
 			if err != nil {
 				return
 			}
 			p.trackConn(up)
-			_, _ = up.Write(raw)
+			_, _ = up.Write(cancelRaw)
 			p.untrackConn(up)
 			_ = up.Close()
 			return
 		default:
 			if code>>16 == 3 {
+				if p.pool != nil && (code&0xffff) > 0 {
+					if err := writeNegotiateProtocolVersion(client, 0); err != nil {
+						return
+					}
+				}
 				startupRaw = raw
 			} else {
 				_ = writeErrorResponse(client, "FATAL", "0A000", fmt.Sprintf("unsupported protocol code %d", code))
@@ -223,6 +258,18 @@ func (p *Proxy) handleClient(client net.Conn) {
 		}
 	}
 
+	if p.pool != nil {
+		params := parseStartupParams(startupRaw)
+		if params["replication"] == "" {
+			p.handleClientPooled(client, cr, params)
+			return
+		}
+	}
+
+	p.handleClientPassthrough(client, cr, startupRaw)
+}
+
+func (p *Proxy) handleClientPassthrough(client net.Conn, cr *bufio.Reader, startupRaw []byte) {
 	upstream, err := dialUpstream(p.ctx, p.opts.Upstream)
 	if err != nil {
 		_ = writeErrorResponse(client, "FATAL", "08006", err.Error())
@@ -317,4 +364,204 @@ func (p *Proxy) handleClient(client net.Conn) {
 	pinSnap := state.pin.Snapshot(connID, time.Now())
 	stateMu.Unlock()
 	p.recordPin(pinSnap)
+}
+
+type wireMsg struct {
+	msgType byte
+	payload []byte
+	raw     []byte
+	err     error
+}
+
+type leasedReader struct {
+	ch   chan wireMsg
+	next chan struct{}
+	done chan struct{}
+}
+
+func startLeasedReader(br *bufio.Reader) *leasedReader {
+	lr := &leasedReader{
+		ch:   make(chan wireMsg),
+		next: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+	go func() {
+		defer close(lr.done)
+		defer close(lr.ch)
+		for {
+			mt, payload, raw, err := readMessage(br)
+			select {
+			case lr.ch <- wireMsg{msgType: mt, payload: payload, raw: raw, err: err}:
+			case <-lr.next:
+				return
+			}
+			if err != nil {
+				return
+			}
+			if _, ok := <-lr.next; !ok {
+				return
+			}
+		}
+	}()
+	return lr
+}
+
+func (lr *leasedReader) stop() {
+	close(lr.next)
+	<-lr.done
+}
+
+func (lr *leasedReader) resume() {
+	lr.next <- struct{}{}
+}
+
+func (p *Proxy) handleClientPooled(client net.Conn, cr *bufio.Reader, params map[string]string) {
+	user := params["user"]
+	if user == "" {
+		user = p.opts.Upstream.User
+	}
+	db := params["database"]
+	if db == "" {
+		db = p.opts.Upstream.Database
+	}
+	if db == "" {
+		db = user
+	}
+	opts := params["options"]
+	if opts == "" {
+		opts = p.opts.Upstream.Options
+	}
+	key := poolKey{user: user, database: db, options: opts}
+
+	// Acquire an initial backend to authenticate and fetch ParameterStatus frames.
+	initBC, err := p.pool.acquire(p.ctx, key, 0, params)
+	if err != nil {
+		_ = writeErrorResponse(client, "FATAL", "08006", err.Error())
+		return
+	}
+	proxyPID, proxySecret := p.cancels.register()
+	defer p.cancels.unregister(proxyPID)
+
+	// Send client-side AuthOk, cached ParameterStatus, synthetic BackendKeyData, ReadyForQuery('I').
+	var handshake []byte
+	handshake = append(handshake, 'R', 0, 0, 0, 8, 0, 0, 0, 0)
+	for _, pf := range initBC.startup.paramFrames {
+		handshake = append(handshake, pf...)
+	}
+	handshake = append(handshake, buildBackendKeyDataFrame(proxyPID, proxySecret)...)
+	handshake = append(handshake, 'Z', 0, 0, 0, 5, 'I')
+	if _, err := client.Write(handshake); err != nil {
+		p.pool.release(initBC, true)
+		return
+	}
+	lastBackendID := initBC.id
+	p.pool.release(initBC, true)
+
+	connID := p.nextID.Add(1)
+	p.connCount.Add(1)
+	state := newSessionState(p.opts.Profile)
+	defer func() {
+		p.qryCount.Add(state.Queries())
+		p.recordPin(state.pin.Snapshot(connID, time.Now()))
+	}()
+
+	clientCh := make(chan wireMsg)
+	stopClient := make(chan struct{})
+	defer close(stopClient)
+	go func() {
+		defer close(clientCh)
+		for {
+			mt, payload, raw, err := readMessage(cr)
+			select {
+			case clientCh <- wireMsg{msgType: mt, payload: payload, raw: raw, err: err}:
+			case <-stopClient:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var bc *backendConn
+	var lr *leasedReader
+
+	releaseCurrent := func(healthy bool) {
+		if bc == nil {
+			return
+		}
+		if !healthy {
+			_ = bc.conn.Close()
+		}
+		if lr != nil {
+			lr.stop()
+			lr = nil
+		}
+		p.cancels.unbind(proxyPID)
+		if healthy {
+			lastBackendID = bc.id
+		}
+		p.pool.release(bc, healthy)
+		bc = nil
+	}
+	defer releaseCurrent(false)
+
+	for {
+		var backendCh <-chan wireMsg
+		if lr != nil {
+			backendCh = lr.ch
+		}
+
+		select {
+		case msg, ok := <-clientCh:
+			if !ok || msg.err != nil {
+				if bc != nil {
+					releaseCurrent(state.CanSwap())
+				}
+				return
+			}
+			if msg.msgType == 'X' {
+				if bc != nil {
+					releaseCurrent(state.CanSwap())
+				}
+				return
+			}
+			if bc == nil {
+				acquired, err := p.pool.acquire(p.ctx, key, lastBackendID, params)
+				if err != nil {
+					_ = writeErrorResponse(client, "FATAL", "08006", err.Error())
+					return
+				}
+				bc = acquired
+				p.cancels.bind(proxyPID, bc.startup.pid, bc.startup.secret)
+				state.SetBackend(bc.id)
+				lr = startLeasedReader(bc.br)
+			}
+			state.OnClientMsg(msg.msgType, msg.payload)
+			if _, err := bc.conn.Write(msg.raw); err != nil {
+				releaseCurrent(false)
+				_ = writeErrorResponse(client, "FATAL", "08006", "upstream write failed: "+err.Error())
+				return
+			}
+
+		case bmsg, ok := <-backendCh:
+			if !ok || bmsg.err != nil {
+				releaseCurrent(false)
+				return
+			}
+			if _, err := client.Write(bmsg.raw); err != nil {
+				releaseCurrent(false)
+				return
+			}
+			fs, sawReady := state.OnBackendMsg(bmsg.msgType, bmsg.payload)
+			if len(fs) > 0 {
+				p.recordFindings(connID, fs)
+			}
+			if sawReady && state.CanSwap() {
+				releaseCurrent(true)
+			} else {
+				lr.resume()
+			}
+		}
+	}
 }
