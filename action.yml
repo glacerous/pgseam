@@ -1,6 +1,10 @@
 name: pgseam
 description: Catch PostgreSQL transaction-pooling bugs and RDS Proxy pinning triggers in CI
 inputs:
+  version:
+    description: Release tag to download (defaults to v0.2.0; falls back to go install for non-tag refs)
+    required: false
+    default: v0.2.0
   profile:
     description: Pooler profile (supavisor, pgbouncer, neon, hyperdrive, rds-proxy, strict)
     required: false
@@ -17,23 +21,73 @@ inputs:
     required: false
     default: DATABASE_URL
   format:
-    description: Report format (text or json)
+    description: Report format (text, json, or sarif)
     required: false
     default: text
   redact:
     description: Redact string literals in reported SQL
     required: false
     default: "false"
+  shuffle-backends:
+    description: Swap upstream backend on every ReadyForQuery('I')
+    required: false
+    default: "false"
+  pool-size:
+    description: Bounded upstream backend pool size (0 = 1:1 pass-through)
+    required: false
+    default: "0"
+  tls:
+    description: Client SSLRequest mode (reject or mitm)
+    required: false
+    default: reject
+  baseline:
+    description: Path to baseline JSON file of suppressed legacy findings
+    required: false
+    default: ""
+  ignore-rule:
+    description: Comma-separated rule IDs to ignore
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
-    - name: Set up Go
-      uses: actions/setup-go@v5
-      with:
-        go-version: "1.25"
-    - name: Install pgseam
+    - name: Install pgseam binary
       shell: bash
-      run: go install github.com/glacerous/pgseam@latest
+      env:
+        PGSEAM_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        arch="$(uname -m)"
+        case "$arch" in
+          x86_64) arch="amd64" ;;
+          aarch64|arm64) arch="arm64" ;;
+        esac
+        ext="tar.gz"
+        bin="pgseam"
+        if [[ "$os" == mingw* || "$os" == msys* || "$os" == cygwin* ]]; then
+          os="windows"
+          ext="zip"
+          bin="pgseam.exe"
+        fi
+        archive="pgseam_${PGSEAM_VERSION#v}_${os}_${arch}.${ext}"
+        base_url="https://github.com/glacerous/pgseam/releases/download/${PGSEAM_VERSION}"
+        tmp="$(mktemp -d)"
+        install_dir="${RUNNER_TEMP:-/tmp}/pgseam-bin"
+        mkdir -p "$install_dir"
+        if curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}" && curl -fsSL "${base_url}/checksums.txt" -o "${tmp}/checksums.txt"; then
+          (cd "$tmp" && grep " ${archive}\$" checksums.txt | sha256sum -c -)
+          if [ "$ext" = "zip" ]; then
+            unzip -q "${tmp}/${archive}" -d "$install_dir"
+          else
+            tar -xzf "${tmp}/${archive}" -C "$install_dir"
+          fi
+          chmod +x "${install_dir}/${bin}"
+          echo "$install_dir" >> "$GITHUB_PATH"
+        else
+          echo "::warning::Release asset ${archive} not found; falling back to go install"
+          go install "github.com/glacerous/pgseam@${PGSEAM_VERSION}"
+        fi
     - name: Run command through pgseam
       shell: bash
       env:
@@ -42,13 +96,30 @@ runs:
         PGSEAM_ENV: ${{ inputs.env }}
         PGSEAM_FORMAT: ${{ inputs.format }}
         PGSEAM_REDACT: ${{ inputs.redact }}
+        PGSEAM_SHUFFLE: ${{ inputs.shuffle-backends }}
+        PGSEAM_POOL_SIZE: ${{ inputs.pool-size }}
+        PGSEAM_TLS: ${{ inputs.tls }}
+        PGSEAM_BASELINE: ${{ inputs.baseline }}
+        PGSEAM_IGNORE_RULE: ${{ inputs.ignore-rule }}
         PGSEAM_CMD: ${{ inputs.command }}
       run: |
-        args=(run --profile "$PGSEAM_PROFILE" --env "$PGSEAM_ENV" --format "$PGSEAM_FORMAT")
+        args=(run --profile "$PGSEAM_PROFILE" --env "$PGSEAM_ENV" --format "$PGSEAM_FORMAT" --tls "$PGSEAM_TLS")
         if [ -n "$PGSEAM_UPSTREAM" ]; then
           args+=(--upstream "$PGSEAM_UPSTREAM")
         fi
         if [ "$PGSEAM_REDACT" = "true" ]; then
           args+=(--redact)
+        fi
+        if [ "$PGSEAM_SHUFFLE" = "true" ]; then
+          args+=(--shuffle-backends)
+        fi
+        if [ "$PGSEAM_POOL_SIZE" != "0" ]; then
+          args+=(--pool-size "$PGSEAM_POOL_SIZE")
+        fi
+        if [ -n "$PGSEAM_BASELINE" ]; then
+          args+=(--baseline "$PGSEAM_BASELINE")
+        fi
+        if [ -n "$PGSEAM_IGNORE_RULE" ]; then
+          args+=(--ignore-rule "$PGSEAM_IGNORE_RULE")
         fi
         pgseam "${args[@]}" -- bash -c "$PGSEAM_CMD"
