@@ -101,8 +101,9 @@ func Lex(sql string) []Token {
 		// Double-quoted identifier: "..."
 		if c == '"' {
 			start := i
-			i, unesc := scanQuotedIdent(sql, i+1)
-			toks = append(toks, Token{Kind: TokQuotedIdent, Raw: sql[start:i], Lower: strings.ToLower(unesc), Start: start, End: i})
+			end, unesc := scanQuotedIdent(sql, i+1)
+			toks = append(toks, Token{Kind: TokQuotedIdent, Raw: sql[start:end], Lower: strings.ToLower(unesc), Start: start, End: end})
+			i = end
 			continue
 		}
 

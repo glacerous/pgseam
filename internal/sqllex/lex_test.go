@@ -123,3 +123,10 @@ func TestLex_RangeDots(t *testing.T) {
 		t.Fatalf("tok[6] = %+v, want 3.14", toks[6])
 	}
 }
+
+func TestLex_QuotedIdentifiersNoLoop(t *testing.T) {
+	toks := Lex(`COPY "copy_test" ("id", "name") FROM STDIN BINARY`)
+	if len(toks) < 6 || toks[1].Kind != TokQuotedIdent || toks[1].Raw != `"copy_test"` {
+		t.Fatalf("unexpected tokens: %+v", toks)
+	}
+}
