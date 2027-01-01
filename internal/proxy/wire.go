@@ -58,6 +58,10 @@ func readStartupPacket(r io.Reader) (code uint32, raw []byte, err error) {
 }
 
 func readMessage(r io.Reader) (msgType byte, payload []byte, raw []byte, err error) {
+	return readMessageReuse(r, nil)
+}
+
+func readMessageReuse(r io.Reader, buf []byte) (msgType byte, payload []byte, raw []byte, err error) {
 	var hdr [5]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return 0, nil, nil, err
@@ -67,7 +71,12 @@ func readMessage(r io.Reader) (msgType byte, payload []byte, raw []byte, err err
 	if n < 4 || n > maxFrameSize {
 		return 0, nil, nil, fmt.Errorf("invalid message length %d for type %q", n, msgType)
 	}
-	raw = make([]byte, 1+int(n))
+	total := 1 + int(n)
+	if cap(buf) >= total {
+		raw = buf[:total]
+	} else {
+		raw = make([]byte, total)
+	}
 	copy(raw[:5], hdr[:])
 	if n > 4 {
 		if _, err := io.ReadFull(r, raw[5:]); err != nil {
@@ -75,6 +84,78 @@ func readMessage(r io.Reader) (msgType byte, payload []byte, raw []byte, err err
 		}
 	}
 	return msgType, raw[5:], raw, nil
+}
+
+const streamCopyThreshold = 1 << 20 // 1 MiB
+
+// forwardFrame reads one PG v3 message from r and writes it to w.
+// Large non-inspected frames ('D' DataRow, 'd' CopyData) above streamCopyThreshold
+// are streamed directly without buffering the whole frame in memory.
+func forwardFrame(r io.Reader, w io.Writer, buf []byte, inspect func(msgType byte, payload []byte)) (msgType byte, nextBuf []byte, err error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, buf, err
+	}
+	msgType = hdr[0]
+	n := binary.BigEndian.Uint32(hdr[1:5])
+	if n < 4 {
+		return 0, buf, fmt.Errorf("invalid message length %d for type %q", n, msgType)
+	}
+	payloadLen := int64(n) - 4
+
+	if (msgType == 'd' || msgType == 'D') && payloadLen > streamCopyThreshold {
+		if _, err := w.Write(hdr[:]); err != nil {
+			return 0, buf, err
+		}
+		if _, err := io.CopyN(w, r, payloadLen); err != nil {
+			return 0, buf, err
+		}
+		return msgType, buf, nil
+	}
+
+	if n > maxFrameSize {
+		return 0, buf, fmt.Errorf("invalid message length %d for type %q", n, msgType)
+	}
+	total := 1 + int(n)
+	if cap(buf) >= total {
+		buf = buf[:total]
+	} else {
+		buf = make([]byte, total)
+	}
+	copy(buf[:5], hdr[:])
+	if payloadLen > 0 {
+		if _, err := io.ReadFull(r, buf[5:]); err != nil {
+			return 0, buf, err
+		}
+	}
+	if inspect != nil {
+		inspect(msgType, buf[5:])
+	}
+	if _, err := w.Write(buf); err != nil {
+		return 0, buf, err
+	}
+	return msgType, buf, nil
+}
+
+func parseBindPayload(payload []byte) (portalName, stmtName string, ok bool) {
+	i := bytes.IndexByte(payload, 0)
+	if i < 0 {
+		return "", "", false
+	}
+	rest := payload[i+1:]
+	j := bytes.IndexByte(rest, 0)
+	if j < 0 {
+		return "", "", false
+	}
+	return string(payload[:i]), string(rest[:j]), true
+}
+
+func parseExecutePayload(payload []byte) (portalName string, ok bool) {
+	i := bytes.IndexByte(payload, 0)
+	if i < 0 {
+		return "", false
+	}
+	return string(payload[:i]), true
 }
 
 func parseParsePayload(payload []byte) (stmtName, query string, ok bool) {

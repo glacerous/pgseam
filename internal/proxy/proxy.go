@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/glacerous/pgseam/internal/rules"
 )
@@ -26,6 +27,7 @@ type Stats struct {
 	Connections uint64
 	Queries     uint64
 	Findings    []rules.Finding
+	Pins        []rules.PinInfo
 }
 
 // Proxy accepts PostgreSQL v3 client connections, forwards raw frames
@@ -44,6 +46,7 @@ type Proxy struct {
 	closed   bool
 	active   map[net.Conn]struct{}
 	findings []rules.Finding
+	pins     []rules.PinInfo
 }
 
 // Start binds ListenAddr and begins accepting connections in the background.
@@ -73,16 +76,19 @@ func (p *Proxy) Addr() string {
 	return p.ln.Addr().String()
 }
 
-// Stats returns a snapshot of connection counts, query counts, and findings.
+// Stats returns a snapshot of connection counts, query counts, findings, and pin summaries.
 func (p *Proxy) Stats() Stats {
 	p.mu.Lock()
 	cp := make([]rules.Finding, len(p.findings))
 	copy(cp, p.findings)
+	pins := make([]rules.PinInfo, len(p.pins))
+	copy(pins, p.pins)
 	p.mu.Unlock()
 	return Stats{
 		Connections: p.connCount.Load(),
 		Queries:     p.qryCount.Load(),
 		Findings:    cp,
+		Pins:        pins,
 	}
 }
 
@@ -147,6 +153,15 @@ func (p *Proxy) recordFindings(connID uint64, fs []rules.Finding) {
 			p.opts.OnFinding(f)
 		}
 	}
+}
+
+func (p *Proxy) recordPin(info *rules.PinInfo) {
+	if info == nil {
+		return
+	}
+	p.mu.Lock()
+	p.pins = append(p.pins, *info)
+	p.mu.Unlock()
 }
 
 func (p *Proxy) acceptLoop() {
@@ -226,7 +241,7 @@ func (p *Proxy) handleClient(client net.Conn) {
 	connID := p.nextID.Add(1)
 	p.connCount.Add(1)
 
-	tracker := rules.NewConnTracker(p.opts.Profile)
+	state := newSessionState(p.opts.Profile)
 	var stateMu sync.Mutex
 	ready := false
 
@@ -239,40 +254,20 @@ func (p *Proxy) handleClient(client net.Conn) {
 	go func() {
 		defer pairWG.Done()
 		defer func() { _ = upstream.Close() }()
+		var buf []byte
 		for {
-			msgType, payload, raw, err := readMessage(cr)
+			msgType, nextBuf, err := forwardFrame(cr, upstream, buf, func(mt byte, payload []byte) {
+				stateMu.Lock()
+				if ready {
+					state.OnClientMsg(mt, payload)
+				}
+				stateMu.Unlock()
+			})
+			buf = nextBuf
 			if err != nil {
 				if err != io.EOF {
 					_ = client.Close()
 				}
-				return
-			}
-
-			stateMu.Lock()
-			isReady := ready
-			if isReady {
-				switch msgType {
-				case 'Q':
-					if sql, ok := parseSimpleQueryPayload(payload); ok {
-						p.qryCount.Add(1)
-						fs := tracker.OnSimpleQuery(sql)
-						p.recordFindings(connID, fs)
-					}
-				case 'P':
-					if name, sql, ok := parseParsePayload(payload); ok {
-						p.qryCount.Add(1)
-						fs := tracker.OnParse(name, sql, 0)
-						p.recordFindings(connID, fs)
-					}
-				case 'C':
-					if kind, name, ok := parseClosePayload(payload); ok {
-						tracker.OnClose(kind, name)
-					}
-				}
-			}
-			stateMu.Unlock()
-
-			if _, err := upstream.Write(raw); err != nil {
 				return
 			}
 			if msgType == 'X' {
@@ -288,24 +283,38 @@ func (p *Proxy) handleClient(client net.Conn) {
 	go func() {
 		defer pairWG.Done()
 		defer func() { _ = client.Close() }()
+		var buf []byte
 		for {
-			msgType, payload, raw, err := readMessage(ur)
-			if err != nil {
-				return
-			}
-
-			if msgType == 'Z' && len(payload) >= 1 {
+			_, nextBuf, err := forwardFrame(ur, client, buf, func(mt byte, payload []byte) {
 				stateMu.Lock()
-				ready = true
-				tracker.SyncTxState(payload[0])
+				if !ready {
+					if mt == 'Z' {
+						ready = true
+						if len(payload) >= 1 {
+							state.txByte = payload[0]
+							state.tracker.SyncTxState(payload[0])
+						}
+					}
+					stateMu.Unlock()
+					return
+				}
+				fs, _ := state.OnBackendMsg(mt, payload)
 				stateMu.Unlock()
-			}
-
-			if _, err := client.Write(raw); err != nil {
+				if len(fs) > 0 {
+					p.recordFindings(connID, fs)
+				}
+			})
+			buf = nextBuf
+			if err != nil {
 				return
 			}
 		}
 	}()
 
 	pairWG.Wait()
+	stateMu.Lock()
+	p.qryCount.Add(state.Queries())
+	pinSnap := state.pin.Snapshot(connID, time.Now())
+	stateMu.Unlock()
+	p.recordPin(pinSnap)
 }
