@@ -18,7 +18,47 @@ import (
 	"github.com/glacerous/pgseam/internal/rules"
 )
 
-var version = "v0.1.0-dev"
+var version = "v0.2.0-dev"
+
+type stringListFlag []string
+
+func (s *stringListFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringListFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			*s = append(*s, part)
+		}
+	}
+	return nil
+}
+
+func makeIgnoreSet(rules []string) map[string]struct{} {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(rules))
+	for _, r := range rules {
+		out[r] = struct{}{}
+	}
+	return out
+}
+
+func appendStepSummary(s report.Summary, redact bool) {
+	path := os.Getenv("GITHUB_STEP_SUMMARY")
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pgseam: warning: open GITHUB_STEP_SUMMARY: %v\n", err)
+		return
+	}
+	defer f.Close()
+	if err := report.WriteStepSummary(f, s, redact); err != nil {
+		fmt.Fprintf(os.Stderr, "pgseam: warning: write GITHUB_STEP_SUMMARY: %v\n", err)
+	}
+}
 
 func main() {
 	os.Exit(dispatch(os.Args[1:]))
@@ -99,10 +139,12 @@ func writeReport(path, format string, s report.Summary, redact bool) error {
 	switch strings.ToLower(format) {
 	case "json":
 		return report.WriteJSON(w, s, redact)
+	case "sarif":
+		return report.WriteSARIF(w, s, redact)
 	case "text", "":
 		return report.WriteText(w, s, redact)
 	default:
-		return fmt.Errorf("unknown format %q (valid: text, json)", format)
+		return fmt.Errorf("unknown format %q (valid: text, json, sarif)", format)
 	}
 }
 
@@ -117,8 +159,13 @@ func cmdRun(args []string) int {
 	tlsMode := fs.String("tls", "reject", "client SSLRequest handling (reject, mitm)")
 	tlsCert := fs.String("tls-cert", "", "PEM certificate path for --tls=mitm")
 	tlsKey := fs.String("tls-key", "", "PEM private key path for --tls=mitm")
-	format := fs.String("format", "text", "report format (text, json)")
+	format := fs.String("format", "text", "report format (text, json, sarif)")
 	reportOut := fs.String("report-out", "", "write report to file path (default stderr)")
+	baselinePath := fs.String("baseline", "", "suppress findings listed in baseline JSON file")
+	writeBaselinePath := fs.String("write-baseline", "", "write deduplicated baseline JSON file from detected findings")
+	var ignoreRules stringListFlag
+	fs.Var(&ignoreRules, "ignore-rule", "rule ID to ignore (repeatable or comma-separated)")
+	noStepSummary := fs.Bool("no-step-summary", false, "do not append Markdown summary to $GITHUB_STEP_SUMMARY")
 	redact := fs.Bool("redact", false, "redact string literals in reported SQL")
 	noFail := fs.Bool("no-fail", false, "exit 0 even when violations are found")
 
@@ -149,6 +196,16 @@ func cmdRun(args []string) int {
 		fmt.Fprintf(os.Stderr, "pgseam run: %v\n", err)
 		return 2
 	}
+	var baseSet map[string]struct{}
+	if *baselinePath != "" {
+		baseSet, err = report.LoadBaseline(*baselinePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgseam run: %v\n", err)
+			return 2
+		}
+	}
+	ignoreSet := makeIgnoreSet(ignoreRules)
+
 	upCfg, err := proxy.ParseUpstreamDSN(dsn)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pgseam run: %v\n", err)
@@ -203,23 +260,34 @@ func cmdRun(args []string) int {
 	cancel()
 
 	st := px.Stats()
+	if *writeBaselinePath != "" {
+		if err := report.WriteBaseline(*writeBaselinePath, st.Findings); err != nil {
+			fmt.Fprintf(os.Stderr, "pgseam run: write baseline: %v\n", err)
+			return 2
+		}
+	}
+	active, suppressed := report.FilterFindings(st.Findings, ignoreSet, baseSet)
 	summary := report.Summary{
 		Profile:     prof.Name,
 		Upstream:    proxy.RedactDSN(dsn),
 		Connections: st.Connections,
 		Queries:     st.Queries,
+		Suppressed:  suppressed,
 		Pins:        st.Pins,
-		Findings:    st.Findings,
+		Findings:    active,
 	}
 	if err := writeReport(*reportOut, *format, summary, *redact); err != nil {
 		fmt.Fprintf(os.Stderr, "pgseam run: write report: %v\n", err)
 		return 2
 	}
+	if !*noStepSummary {
+		appendStepSummary(summary, *redact)
+	}
 
 	if childCode != 0 {
 		return childCode
 	}
-	if len(st.Findings) > 0 && !*noFail {
+	if len(active) > 0 && !*noFail {
 		return 1
 	}
 	return 0
@@ -236,7 +304,11 @@ func cmdProxy(args []string) int {
 	tlsMode := fs.String("tls", "reject", "client SSLRequest handling (reject, mitm)")
 	tlsCert := fs.String("tls-cert", "", "PEM certificate path for --tls=mitm")
 	tlsKey := fs.String("tls-key", "", "PEM private key path for --tls=mitm")
-	format := fs.String("format", "text", "summary report format (text, json)")
+	format := fs.String("format", "text", "summary report format (text, json, sarif)")
+	baselinePath := fs.String("baseline", "", "suppress findings listed in baseline JSON file")
+	writeBaselinePath := fs.String("write-baseline", "", "write deduplicated baseline JSON file from detected findings")
+	var ignoreRules stringListFlag
+	fs.Var(&ignoreRules, "ignore-rule", "rule ID to ignore (repeatable or comma-separated)")
 	redact := fs.Bool("redact", false, "redact string literals in reported SQL")
 	failOnViolation := fs.Bool("fail-on-violation", false, "exit 1 on shutdown if violations were detected")
 
@@ -257,6 +329,16 @@ func cmdProxy(args []string) int {
 		fmt.Fprintf(os.Stderr, "pgseam proxy: %v\n", err)
 		return 2
 	}
+	var baseSet map[string]struct{}
+	if *baselinePath != "" {
+		baseSet, err = report.LoadBaseline(*baselinePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgseam proxy: %v\n", err)
+			return 2
+		}
+	}
+	ignoreSet := makeIgnoreSet(ignoreRules)
+
 	upCfg, err := proxy.ParseUpstreamDSN(dsn)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pgseam proxy: %v\n", err)
@@ -273,8 +355,11 @@ func cmdProxy(args []string) int {
 		TLSCert:         *tlsCert,
 		TLSKey:          *tlsKey,
 		OnFinding: func(f rules.Finding) {
-			if strings.ToLower(*format) != "json" {
-				_ = report.WriteFindingLine(os.Stderr, f, *redact)
+			if strings.ToLower(*format) == "text" {
+				active, _ := report.FilterFindings([]rules.Finding{f}, ignoreSet, baseSet)
+				if len(active) > 0 {
+					_ = report.WriteFindingLine(os.Stderr, active[0], *redact)
+				}
 			}
 		},
 		OnDiagnostic: func(msg string) {
@@ -298,19 +383,27 @@ func cmdProxy(args []string) int {
 	cancel()
 
 	st := px.Stats()
+	if *writeBaselinePath != "" {
+		if err := report.WriteBaseline(*writeBaselinePath, st.Findings); err != nil {
+			fmt.Fprintf(os.Stderr, "pgseam proxy: write baseline: %v\n", err)
+			return 2
+		}
+	}
+	active, suppressed := report.FilterFindings(st.Findings, ignoreSet, baseSet)
 	summary := report.Summary{
 		Profile:     prof.Name,
 		Upstream:    proxy.RedactDSN(dsn),
 		Connections: st.Connections,
 		Queries:     st.Queries,
+		Suppressed:  suppressed,
 		Pins:        st.Pins,
-		Findings:    st.Findings,
+		Findings:    active,
 	}
 	if err := writeReport("", *format, summary, *redact); err != nil {
 		fmt.Fprintf(os.Stderr, "pgseam proxy: write report: %v\n", err)
 		return 2
 	}
-	if *failOnViolation && len(st.Findings) > 0 {
+	if *failOnViolation && len(active) > 0 {
 		return 1
 	}
 	return 0
