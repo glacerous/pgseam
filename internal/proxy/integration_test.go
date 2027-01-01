@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -606,21 +607,28 @@ func TestIntegration_TLSMITMAndReject(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("reject mode emits fail-loud diagnostic on sslmode=require", func(t *testing.T) {
+		var diagMu sync.Mutex
 		var diags []string
 		px, addr := startTestProxyWithOpts(t, Options{
 			Upstream: upCfg,
 			Profile:  prof,
 			TLSMode:  "reject",
 			OnDiagnostic: func(msg string) {
+				diagMu.Lock()
 				diags = append(diags, msg)
+				diagMu.Unlock()
 			},
 		})
 		dsn := fmt.Sprintf("postgres://postgres@%s/postgres?sslmode=require", addr)
 		if _, err := pgx.Connect(ctx, dsn); err == nil {
 			t.Fatalf("expected sslmode=require to fail under --tls=reject")
 		}
-		if px.Stats().TLSRejects == 0 || len(diags) == 0 {
-			t.Fatalf("expected TLSRejects > 0 and diagnostic, got rejects=%d diags=%v", px.Stats().TLSRejects, diags)
+		diagMu.Lock()
+		nDiags := len(diags)
+		snap := append([]string(nil), diags...)
+		diagMu.Unlock()
+		if px.Stats().TLSRejects == 0 || nDiags == 0 {
+			t.Fatalf("expected TLSRejects > 0 and diagnostic, got rejects=%d diags=%v", px.Stats().TLSRejects, snap)
 		}
 	})
 
