@@ -1,18 +1,79 @@
 # pgseam
 
-Catch PostgreSQL transaction-pooling bugs and AWS RDS Proxy pinning triggers in CI before production.
+Catch `SQLSTATE 26000: prepared statement does not exist`, session-state leaks, and AWS RDS Proxy pinning triggers in CI before deploying against Supavisor `:6543`, Neon `-pooler`, Cloudflare Hyperdrive, or PgBouncer.
 
-`pgseam` sits between your test suite and Postgres as a v3 wire-protocol proxy. Point your existing `DATABASE_URL` at it with zero app changes, run your tests, and get exact violating SQL plus fix hints as text, JSON, SARIF, or a GitHub step summary.
+`pgseam` sits between your test suite and Postgres as a v3 wire-protocol proxy. Point your existing `DATABASE_URL` at it with zero app changes, run your tests (Go, Node/TS, Python, Rails, anything speaking Postgres wire protocol), and get exact violating SQL plus fix hints as text, JSON, SARIF, or a GitHub step summary.
 
-With `--shuffle-backends`, `pgseam` maintains a bounded pool of authenticated upstream backends and swaps the client onto a different backend on every `ReadyForQuery('I')`. Hidden session-state bugs (`SET`, temp tables, named prepared statements) fail live in CI with real Postgres errors (like `SQLSTATE 26000`) instead of waiting for production traffic.
+With `--shuffle-backends`, `pgseam` maintains a bounded pool of authenticated upstream backends and swaps the client onto a different backend on every `ReadyForQuery('I')`. Hidden session-state bugs (`SET`, temp tables, named prepared statements) fail live in CI with real Postgres errors instead of waiting for production traffic.
+
+Pairs with [`pglocksim`](https://github.com/glacerous/pglocksim) (live PostgreSQL migration lock-queue & table-rewrite simulator for CI).
+
+## Example output (PostgreSQL 18.4)
+
+Running `pgseam run --profile supavisor --shuffle-backends --pool-size 2 -- <cmd>` against a default `pgx` client and a leaked `SET`:
+
+```text
+query error: ERROR: prepared statement "stmtcache_27e286f42bdb4dd46fdafba2ae1f6f49fd981fb94f3e24c2" does not exist (SQLSTATE 26000)
+pgseam profile=supavisor upstream=postgres://postgres@127.0.0.1:59876/postgres?sslmode=disable conns=1 queries=2 violations=3
+  [error] named-prepared-stmt (conn=1 tx=idle) named protocol prepared statement "stmtcache_27e286f42bdb4dd46fdafba2ae1f6f49fd981fb94f3e24c2" is not supported by supavisor transaction mode
+    sql: SELECT $1::int + 10
+    fix: Disable prepared statements in driver (pgx QueryExecModeExec/SimpleProtocol, postgres.js prepare: false, Prisma ?pgbouncer=true)
+  [error] cross-tx-bind (conn=1 tx=idle) named prepared statement "stmtcache_27e286f42bdb4dd46fdafba2ae1f6f49fd981fb94f3e24c2" parsed on backend=2 was bound on backend=1 after transaction swap
+    sql: SELECT $1::int + 10
+    fix: Use unnamed statements (pgx QueryExecModeExec/SimpleProtocol) or close/re-prepare within the same transaction
+  [error] session-set (conn=1 tx=idle) session-scoped SET leaks state onto pooled backend connections
+    sql: SET search_path = public
+    fix: Use SET LOCAL inside a transaction block (or pooler startup options)
+```
+
+With `--profile rds-proxy`, it tracks sticky session pinning triggers and how many subsequent queries stayed pinned:
+
+```text
+pgseam profile=rds-proxy upstream=postgres://postgres@127.0.0.1:59876/postgres?sslmode=disable conns=1 queries=3 violations=2
+pgseam pinned_conns=1 pinned_queries=4
+  [pin] cursor-declare (conn=1 tx=in_tx) DECLARE cursor pins the AWS RDS Proxy session
+    sql: DECLARE c CURSOR FOR SELECT 1
+    fix: Paginate with WHERE/LIMIT instead of declaring cursors over RDS Proxy
+  [pin] large-statement (conn=1 tx=idle) statement is 16409 bytes (exceeds 16384-byte rds-proxy limit)
+    sql: SELECT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...
+    fix: Keep individual statements under 16 KiB or move large literals into parameters/COPY
+```
+
+Reproduce both with [`examples/pooling-repro/`](examples/pooling-repro/main.go) or inspect [`.github/workflows/demo.yml`](.github/workflows/demo.yml).
 
 ## Install
+
+### GitHub Action (no Go required)
+
+```yaml
+- uses: glacerous/pgseam@v0.2.1
+  with:
+    profile: supavisor
+    shuffle-backends: "true"
+    command: npm test # or pytest, bundle exec rspec, go test ./...
+```
+
+The action downloads the matching release archive, verifies SHA256 against `checksums.txt`, and falls back to `go install` only if the asset isn't found.
+
+### Prebuilt binary (Linux / macOS, no Go required)
+
+```bash
+VER=v0.2.1
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$(uname -m); [ "$ARCH" = "x86_64" ] && ARCH=amd64; [ "$ARCH" = "aarch64" ] && ARCH=arm64
+curl -fsSL "https://github.com/glacerous/pgseam/releases/download/${VER}/pgseam_${VER#v}_${OS}_${ARCH}.tar.gz" \
+  | tar -xz -C /usr/local/bin pgseam
+```
+
+Windows `.zip` archives and `checksums.txt` are attached to every [GitHub release](https://github.com/glacerous/pgseam/releases).
+
+### Go
 
 ```bash
 go install github.com/glacerous/pgseam@latest
 ```
 
-Zero CGO. Zero external runtime dependencies (pure Go stdlib binary; `pgx/v5` is test-only).
+Zero CGO. Zero external runtime dependencies (pure Go stdlib binary; `pgx/v5` is only used by tests and `examples/`).
 
 ## Usage
 
@@ -117,17 +178,9 @@ Microbenchmarks (`go test -run '^$' -bench . -benchmem ./internal/sqllex ./inter
 - `--format sarif`: minimal OASIS SARIF 2.1.0 (uses synthetic URI `pgseam-wire-session` line 1 + logical location `conn=<id>`, since wire findings have no source file path)
 - When `GITHUB_STEP_SUMMARY` is set, `pgseam run` appends a Markdown table automatically (opt out with `--no-step-summary`).
 
-## GitHub Actions
+## vs running PgBouncer in CI
 
-```yaml
-- uses: glacerous/pgseam@v0.2.0
-  with:
-    profile: supavisor
-    shuffle-backends: "true"
-    command: go test ./...
-```
-
-The action downloads the matching release archive and verifies its SHA256 against `checksums.txt`, falling back to `go install` only when the release asset isn't available.
+Spinning up real PgBouncer in CI catches `26000` only if enough pooled traffic collides on the same prepared statement, and it still won't flag AWS RDS Proxy pinning triggers (`DECLARE` cursors, `>16 KiB` statements) or emit fix hints and SARIF. `pgseam` swaps backends deterministically on every `ReadyForQuery('I')` and checks wire/SQL rules in one binary with no pooler config file.
 
 ## Coding agents
 

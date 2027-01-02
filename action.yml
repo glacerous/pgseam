@@ -1,10 +1,13 @@
 name: pgseam
 description: Catch PostgreSQL transaction-pooling bugs and RDS Proxy pinning triggers in CI
+branding:
+  icon: shuffle
+  color: blue
 inputs:
   version:
-    description: Release tag to download (defaults to v0.2.0; falls back to go install for non-tag refs)
+    description: Release tag to download (defaults to v0.2.1; falls back to go install for non-tag refs)
     required: false
-    default: v0.2.0
+    default: v0.2.1
   profile:
     description: Pooler profile (supavisor, pgbouncer, neon, hyperdrive, rds-proxy, strict)
     required: false
