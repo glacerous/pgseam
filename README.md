@@ -55,6 +55,12 @@ Reproduce both with [`examples/pooling-repro/`](examples/pooling-repro/main.go) 
 
 The action downloads the matching release archive, verifies SHA256 against `checksums.txt`, and falls back to `go install` only if the asset isn't found.
 
+### npm / npx (Node / TypeScript, no Go required)
+
+```bash
+npx pgseam run --profile supavisor --shuffle-backends -- npm test
+```
+
 ### Homebrew (macOS / Linux)
 
 ```bash
