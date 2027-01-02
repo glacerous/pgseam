@@ -55,6 +55,19 @@ Reproduce both with [`examples/pooling-repro/`](examples/pooling-repro/main.go) 
 
 The action downloads the matching release archive, verifies SHA256 against `checksums.txt`, and falls back to `go install` only if the asset isn't found.
 
+### Homebrew (macOS / Linux)
+
+```bash
+brew install glacerous/tap/pgseam
+```
+
+### Docker / GHCR (GitLab CI, CircleCI, Buildkite)
+
+```bash
+docker run --rm --network host -e DATABASE_URL="$DATABASE_URL" \
+  ghcr.io/glacerous/pgseam:v0.2.1 proxy --listen 127.0.0.1:6432 --profile supavisor --shuffle-backends
+```
+
 ### Prebuilt binary (Linux / macOS, no Go required)
 
 ```bash

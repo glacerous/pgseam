@@ -1,0 +1,35 @@
+{
+  "name": "pgseam",
+  "version": "0.2.1",
+  "description": "Catch PostgreSQL transaction-pooling bugs and RDS Proxy pinning triggers in CI.",
+  "license": "MIT",
+  "bin": {
+    "pgseam": "bin/pgseam.js"
+  },
+  "files": [
+    "bin/pgseam.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/glacerous/pgseam.git"
+  },
+  "homepage": "https://www.azzaky.tech/writing/pgseam/",
+  "bugs": {
+    "url": "https://github.com/glacerous/pgseam/issues"
+  },
+  "keywords": [
+    "postgres",
+    "postgresql",
+    "pgbouncer",
+    "supavisor",
+    "neon",
+    "hyperdrive",
+    "rds-proxy",
+    "ci"
+  ]
+}
